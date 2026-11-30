@@ -1026,21 +1026,203 @@ export function mountIntakeDrawer(config = {}) {
     })
   }
 
-  async function capturePageCanvas(scale) {
+  const SCREENSHOT_LIB_URL = 'https://esm.sh/modern-screenshot@4.6.0'
+  const CAPTURE_SKIP_ATTR = 'data-ai2h-intake-skip'
+  const BLANK_PIXEL =
+    'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
+  // Per remote asset (image, font, background). The library default is 30 s,
+  // and a single stalled request used to block the whole capture that long.
+  const CAPTURE_ASSET_TIMEOUT_MS = 2500
+  // Hard ceiling so the drawer always comes back, whatever the page does.
+  const CAPTURE_TOTAL_TIMEOUT_MS = 12000
+
+  let screenshotLibPromise = null
+
+  function loadScreenshotLib() {
+    if (!screenshotLibPromise) {
+      screenshotLibPromise = import(SCREENSHOT_LIB_URL).catch((error) => {
+        screenshotLibPromise = null
+        throw error
+      })
+    }
+    return screenshotLibPromise
+  }
+
+  class CaptureTimeoutError extends Error {}
+
+  function withTimeout(promise, ms) {
+    let timer
+    return Promise.race([
+      promise.finally(() => clearTimeout(timer)),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new CaptureTimeoutError('La capture a pris trop de temps. Réessayez ou importez une image.')),
+          ms
+        )
+      }),
+    ])
+  }
+
+  function intersectsRect(box, rect) {
+    return box.width > 0
+      && box.height > 0
+      && box.right > rect.x
+      && box.left < rect.x + rect.width
+      && box.bottom > rect.y
+      && box.top < rect.y + rect.height
+  }
+
+  function videoFrameDataUrl(video) {
     try {
-      const { domToCanvas } = await import('https://esm.sh/modern-screenshot@4.6.0')
-      return await domToCanvas(document.documentElement, {
+      if (video.readyState < 2 || !video.videoWidth) return ''
+      const canvas = document.createElement('canvas')
+      canvas.width = video.videoWidth
+      canvas.height = video.videoHeight
+      canvas.getContext('2d').drawImage(video, 0, 0)
+      return canvas.toDataURL('image/jpeg', 0.9)
+    } catch {
+      return '' // cross-origin video: the canvas is tainted
+    }
+  }
+
+  /**
+   * modern-screenshot waits for every <img>/<video> on the page to load
+   * (lazy images below the fold never do, so it sat there until its timeout),
+   * then re-downloads every image, and reloads every video from scratch
+   * with no timeout at all (a `preload="none"` video hung it forever).
+   *
+   * Only media inside the selection matters. For everything else we shadow
+   * the properties the library reads so it treats them as already loaded,
+   * and tag them so the clone swaps them for a blank pixel. Videos inside
+   * the selection are replaced by their current frame. Returns a restore fn.
+   */
+  function prepareMediaForCapture(rect) {
+    const restores = []
+    const shadow = (node, key, value) => {
+      Object.defineProperty(node, key, { configurable: true, get: () => value })
+      restores.push(() => delete node[key])
+    }
+
+    for (const img of document.querySelectorAll('img')) {
+      if (img.closest('#ai2h-intake-root')) continue
+      if (img.complete && intersectsRect(img.getBoundingClientRect(), rect)) continue
+      img.setAttribute(CAPTURE_SKIP_ATTR, '')
+      restores.push(() => img.removeAttribute(CAPTURE_SKIP_ATTR))
+      if (!img.complete) {
+        shadow(img, 'complete', true)
+        shadow(img, 'decode', () => Promise.resolve())
+      }
+    }
+
+    for (const video of document.querySelectorAll('video')) {
+      const visible = intersectsRect(video.getBoundingClientRect(), rect)
+      const poster = (visible && videoFrameDataUrl(video)) || video.poster || BLANK_PIXEL
+      // Empty sources make the library skip the load wait and use `poster`.
+      shadow(video, 'currentSrc', '')
+      shadow(video, 'src', '')
+      shadow(video, 'poster', poster)
+    }
+
+    return () => {
+      for (const restore of restores) restore()
+    }
+  }
+
+  function blankSkippedMedia(clone) {
+    if (!(clone instanceof Element)) return
+    for (const img of clone.querySelectorAll(`img[${CAPTURE_SKIP_ATTR}]`)) {
+      img.removeAttribute(CAPTURE_SKIP_ATTR)
+      if (img.parentElement?.tagName === 'PICTURE') {
+        for (const source of img.parentElement.querySelectorAll('source')) source.remove()
+      }
+      img.removeAttribute('srcset')
+      img.removeAttribute('sizes')
+      img.src = BLANK_PIXEL
+    }
+  }
+
+  /**
+   * Renders only the selected viewport rectangle. The cloned page keeps its
+   * full layout size, but it is shifted so the selection sits at the origin
+   * and the SVG/canvas is only as big as the selection — a full-page canvas
+   * at devicePixelRatio 2 is slow and can exceed browser canvas limits.
+   */
+  async function captureDomRegion(rect, scale) {
+    const { createContext, domToCanvas, destroyContext } = await loadScreenshotLib()
+    const docEl = document.documentElement
+    const restore = prepareMediaForCapture(rect)
+    let context
+    try {
+      context = await createContext(docEl, {
         scale,
-        width: document.documentElement.scrollWidth,
-        height: document.documentElement.scrollHeight,
+        width: docEl.scrollWidth,
+        height: docEl.scrollHeight,
+        timeout: CAPTURE_ASSET_TIMEOUT_MS,
         filter: (node) => {
           if (!(node instanceof Element)) return true
           return !node.classList?.contains('ai2h-intake-capture-overlay')
+            && !node.classList?.contains('ai2h-intake-capture-busy')
             && node.id !== 'ai2h-intake-root'
         },
+        onCloneNode: (clone) => {
+          blankSkippedMedia(clone)
+          if (clone instanceof HTMLElement) {
+            const x = rect.x + window.scrollX
+            const y = rect.y + window.scrollY
+            clone.style.setProperty('transform', `translate(${-x}px, ${-y}px)`, 'important')
+            clone.style.setProperty('transform-origin', '0 0', 'important')
+          }
+          context.width = rect.width
+          context.height = rect.height
+        },
       })
-    } catch {
-      return captureViaDisplayMedia(scale)
+      return await domToCanvas(context)
+    } finally {
+      restore()
+      if (context) destroyContext(context)
+    }
+  }
+
+  function showCaptureBusy() {
+    const pill = el('div', {
+      className: 'ai2h-intake-capture-hint ai2h-intake-capture-busy',
+      text: 'Capture en cours…',
+    })
+    document.body.append(pill)
+    return () => pill.remove()
+  }
+
+  function cropCanvas(source, sx, sy, sw, sh) {
+    sw = Math.min(sw, source.width - sx)
+    sh = Math.min(sh, source.height - sy)
+    if (sw < 4 || sh < 4) throw new Error('La zone sélectionnée est trop petite')
+    const crop = document.createElement('canvas')
+    crop.width = sw
+    crop.height = sh
+    const ctx = crop.getContext('2d')
+    if (!ctx) throw new Error('Impossible de créer le canevas de capture')
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, sw, sh)
+    return crop
+  }
+
+  async function captureRegionCanvas(rect) {
+    const scale = window.devicePixelRatio || 1
+    try {
+      return await withTimeout(captureDomRegion(rect, scale), CAPTURE_TOTAL_TIMEOUT_MS)
+    } catch (error) {
+      if (error instanceof CaptureTimeoutError) throw error
+      // DOM rendering unavailable (library blocked by CSP, offline…): fall back
+      // to asking the browser for a screen capture of the tab.
+      const full = await captureViaDisplayMedia(scale)
+      const scaleX = full.width / Math.max(1, window.innerWidth)
+      const scaleY = full.height / Math.max(1, window.innerHeight)
+      return cropCanvas(
+        full,
+        Math.round(rect.x * scaleX),
+        Math.round(rect.y * scaleY),
+        Math.round(rect.width * scaleX),
+        Math.round(rect.height * scaleY)
+      )
     }
   }
 
@@ -1078,7 +1260,6 @@ export function mountIntakeDrawer(config = {}) {
       track.stop()
       stream.getTracks().forEach((item) => item.stop())
 
-      canvas.__ai2hFromDisplayMedia = true
       return canvas
     } catch (error) {
       stream.getTracks().forEach((item) => item.stop())
@@ -1093,44 +1274,18 @@ export function mountIntakeDrawer(config = {}) {
     state.createError = ''
     render()
     if (root) root.style.visibility = 'hidden'
+    // Fetch the rendering library while the user is still dragging.
+    loadScreenshotLib().catch(() => {})
 
+    let hideBusy = null
     try {
       const rect = await selectRegion()
       if (!rect || rect.width < 8 || rect.height < 8) {
         return
       }
 
-      const scale = window.devicePixelRatio || 1
-      const full = await capturePageCanvas(scale)
-
-      let sx
-      let sy
-      let sw
-      let sh
-      if (full.__ai2hFromDisplayMedia) {
-        const scaleX = full.width / Math.max(1, window.innerWidth)
-        const scaleY = full.height / Math.max(1, window.innerHeight)
-        sx = Math.round(rect.x * scaleX)
-        sy = Math.round(rect.y * scaleY)
-        sw = Math.round(rect.width * scaleX)
-        sh = Math.round(rect.height * scaleY)
-      } else {
-        sx = Math.round((rect.x + window.scrollX) * scale)
-        sy = Math.round((rect.y + window.scrollY) * scale)
-        sw = Math.round(rect.width * scale)
-        sh = Math.round(rect.height * scale)
-      }
-
-      sw = Math.min(sw, full.width - sx)
-      sh = Math.min(sh, full.height - sy)
-      if (sw < 4 || sh < 4) throw new Error('La zone sélectionnée est trop petite')
-
-      const crop = document.createElement('canvas')
-      crop.width = sw
-      crop.height = sh
-      const ctx = crop.getContext('2d')
-      if (!ctx) throw new Error('Impossible de créer le canevas de capture')
-      ctx.drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh)
+      hideBusy = showCaptureBusy()
+      const crop = await captureRegionCanvas(rect)
 
       const blob = await new Promise((resolve) => crop.toBlob(resolve, 'image/png'))
       if (!blob) throw new Error('Impossible d’exporter la capture')
@@ -1144,6 +1299,7 @@ export function mountIntakeDrawer(config = {}) {
         ? 'La capture a échoué à cause du CSS de cette page. Essayez « Importer des fichiers ».'
         : message
     } finally {
+      if (hideBusy) hideBusy()
       if (root) root.style.visibility = ''
       state.capturing = false
       state.open = true

@@ -752,3 +752,7 @@
   color: var(--ai2h-intake-muted);
   font: 500 0.85rem/1.4 system-ui, -apple-system, Segoe UI, sans-serif;
 }
+
+.ai2h-intake-capture-busy {
+  z-index: calc(var(--ai2h-intake-z) + 10);
+}
