@@ -67,7 +67,7 @@ export class IntakeClient {
     if (hasFiles) {
       const form = new FormData()
       form.set('title', title)
-      form.set('category', input.category)
+      if (input.category) form.set('category', input.category)
       form.set('body', body)
       if (input.labels) form.set('labels', JSON.stringify(input.labels))
       if (input.linkedIntakeId) form.set('linked_intake_id', input.linkedIntakeId)
@@ -91,7 +91,7 @@ export class IntakeClient {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title,
-          category: input.category,
+          category: input.category ?? null,
           body,
           labels: input.labels ?? [],
           linked_intake_id: input.linkedIntakeId ?? null,
@@ -147,6 +147,14 @@ export class IntakeClient {
 
   async logout(sessionToken: string): Promise<void> {
     await this.#browserAuth('logout', { method: 'POST', sessionToken })
+  }
+
+  /** Trades a one-time sign-in link token (`itl_…`) for a browser session. */
+  async exchangeLoginLink(token: string): Promise<BrowserSessionCreated> {
+    return this.#browserAuth<BrowserSessionCreated>('exchange', {
+      method: 'POST',
+      json: { token },
+    })
   }
 
   async #browserAuth<T>(

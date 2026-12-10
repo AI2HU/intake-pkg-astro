@@ -35,6 +35,7 @@ export const ALL: APIRoute = async ({ params, request, url }) => {
   if (resource === 'browser-auth' && segments.length === 2 && method === 'POST' && getIntakeConfig().otp) {
     if (id === 'request-otp') return ctrl.requestOtp(request)
     if (id === 'verify-otp') return ctrl.verifyOtp(request)
+    if (id === 'exchange') return ctrl.exchangeLoginLink(request)
     if (id === 'logout') return ctrl.logout(request)
   }
 

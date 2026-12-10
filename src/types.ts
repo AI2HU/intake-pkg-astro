@@ -137,7 +137,8 @@ export type BrowserSessionCreated = {
 
 export type CreateIntakeInput = {
   title?: string
-  category: IntakeCategory
+  /** Usually left out: qualification infers the category. */
+  category?: IntakeCategory
   body: string
   labels?: string[]
   linkedIntakeId?: string

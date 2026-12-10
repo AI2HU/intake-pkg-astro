@@ -129,6 +129,18 @@ export class IntakeController {
     })
   }
 
+  async exchangeLoginLink(request: Request) {
+    const input = await readInput(request)
+    const token = String(input.get('token') ?? '').trim()
+    if (!token) {
+      return json(422, { error: 'le lien de connexion est obligatoire' })
+    }
+    return this.#forward(async () => {
+      const session = await this.#client.exchangeLoginLink(token)
+      return json(200, session)
+    })
+  }
+
   async logout(request: Request) {
     const auth = this.#auth(request)
     if (auth instanceof Response) return auth
@@ -192,10 +204,11 @@ export class IntakeController {
       labels = labelsRaw
     }
 
-    if (!body || !isCategory(category)) {
-      return json(422, {
-        error: 'le corps et la catégorie (feature|bug|ui) sont obligatoires',
-      })
+    if (!body) {
+      return json(422, { error: 'le corps est obligatoire' })
+    }
+    if (category && !isCategory(category)) {
+      return json(422, { error: 'catégorie invalide (feature|bug|ui)' })
     }
 
     const files: NonNullable<CreateIntakeInput['files']> = []
@@ -212,7 +225,7 @@ export class IntakeController {
       const intake = await this.#client.createIntake(
         {
           title,
-          category,
+          category: isCategory(category) ? category : undefined,
           body,
           labels,
           clientContext,

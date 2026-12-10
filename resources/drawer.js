@@ -4,9 +4,32 @@ export function mountIntakeDrawer(config = {}) {
 
   const STATUSES = ['received', 'unclear', 'scoped', 'qualified', 'completed', 'failed', 'archived']
   const CATEGORIES = ['feature', 'bug', 'ui']
-  const KINDS = [...CATEGORIES, 'unknown']
   const CONSOLE_BUFFER_MAX = 100
   const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug']
+
+  const LINK_TOKEN_PARAM = 'intake_token'
+
+  /**
+   * Reads a one-time sign-in token from `#intake_token=…` and removes it from the address
+   * bar at once, so it never ends up in history or in `client_context.page_url`.
+   */
+  function takeLinkToken() {
+    const hash = location.hash.replace(/^#/, '')
+    if (!hash.includes(`${LINK_TOKEN_PARAM}=`)) return ''
+    const params = new URLSearchParams(hash)
+    const token = (params.get(LINK_TOKEN_PARAM) || '').trim()
+    params.delete(LINK_TOKEN_PARAM)
+    const rest = params.toString()
+    try {
+      const clean = `${location.pathname}${location.search}${rest ? `#${rest}` : ''}`
+      history.replaceState(history.state, '', clean)
+    } catch {
+      // sandboxed iframe
+    }
+    return token
+  }
+
+  const initialLinkToken = takeLinkToken()
 
   const consoleBuffer = []
 
@@ -152,24 +175,33 @@ export function mountIntakeDrawer(config = {}) {
       info: '',
     },
     open: false,
+    /** Quick menu above the launcher pill. */
+    menuOpen: false,
+    /** Element targeting mode is running: the launcher and drawer are hidden meanwhile. */
+    targeting: false,
+    /** Changes picked in targeting mode, waiting to be sent: { id, label, desc, crop, page, cropUrl, pageUrl }. */
+    targets: [],
+    targetContext: '',
+    groupTargets: false,
+    targetEditId: null,
+    sendingTargets: false,
+    targetError: '',
+    /** Where the create form was opened from: '' (generic), 'bug' or 'idea'. */
+    createKind: '',
+    trackFilter: 'action',
+    trackOk: '',
     /** Categories the user may use, from GET /authorization. `null` until loaded. */
     categories: null,
     authzLoading: false,
     authzError: '',
     tab: 'create',
-    createStep: 1,
-    kind: null,
     bodyDraft: '',
-    statusFilter: '',
-    search: '',
     files: [],
     intakes: [],
     listTotal: 0,
     statusCounts: {},
     loadingList: false,
     submitting: false,
-    expandedClarifyId: null,
-    expandedListId: null,
     clarifyDrafts: {},
     clarifyCategories: {},
     clarifyingId: null,
@@ -190,34 +222,16 @@ export function mountIntakeDrawer(config = {}) {
       const data = JSON.parse(raw)
       if (!data || typeof data !== 'object') return
 
-      if (
-        data.tab === 'create' ||
-        data.tab === 'clarify' ||
-        data.tab === 'verify' ||
-        data.tab === 'list'
-      ) {
-        state.tab = data.tab
-      }
-      if (data.createStep === 1 || data.createStep === 2) {
-        state.createStep = data.createStep
-      }
-      if (KINDS.includes(data.kind)) {
-        state.kind = data.kind
-      }
+      if (data.tab === 'create') state.tab = 'create'
+      // Older versions had separate clarify / verify / list tabs: they are all "Suivi" now.
+      else if (['track', 'clarify', 'verify', 'list'].includes(data.tab)) state.tab = 'track'
+      if (['action', 'progress', 'done'].includes(data.trackFilter)) state.trackFilter = data.trackFilter
       if (typeof data.bodyDraft === 'string') state.bodyDraft = data.bodyDraft
-      if (typeof data.statusFilter === 'string') state.statusFilter = data.statusFilter
-      if (typeof data.search === 'string') state.search = data.search
       if (data.clarifyDrafts && typeof data.clarifyDrafts === 'object') {
         state.clarifyDrafts = data.clarifyDrafts
       }
       if (data.clarifyCategories && typeof data.clarifyCategories === 'object') {
         state.clarifyCategories = data.clarifyCategories
-      }
-      if (typeof data.expandedClarifyId === 'string' || data.expandedClarifyId === null) {
-        state.expandedClarifyId = data.expandedClarifyId
-      }
-      if (typeof data.expandedListId === 'string' || data.expandedListId === null) {
-        state.expandedListId = data.expandedListId
       }
     } catch {
       // ignore corrupt memory
@@ -230,15 +244,10 @@ export function mountIntakeDrawer(config = {}) {
         MEMORY_KEY,
         JSON.stringify({
           tab: state.tab,
-          createStep: state.createStep,
-          kind: state.kind,
+          trackFilter: state.trackFilter,
           bodyDraft: state.bodyDraft,
-          statusFilter: state.statusFilter,
-          search: state.search,
           clarifyDrafts: state.clarifyDrafts,
           clarifyCategories: state.clarifyCategories,
-          expandedClarifyId: state.expandedClarifyId,
-          expandedListId: state.expandedListId,
         })
       )
     } catch {
@@ -332,8 +341,6 @@ export function mountIntakeDrawer(config = {}) {
   }
 
   async function resetCreateForm() {
-    state.createStep = 1
-    state.kind = null
     state.bodyDraft = ''
     revokePreviews()
     state.files = []
@@ -348,21 +355,10 @@ export function mountIntakeDrawer(config = {}) {
     return Array.isArray(state.categories) ? state.categories : []
   }
 
-  /** Keeps the create form consistent with the categories the user may use. */
+  /** Drops clarify drafts for categories the user may no longer use. */
   function applyCategoryAccess() {
     if (!Array.isArray(state.categories)) return
     const allowed = state.categories
-    if (allowed.length === 1) {
-      // A single category: preselect it and skip the type step.
-      state.kind = allowed[0]
-      state.createStep = 2
-    } else if (
-      state.kind &&
-      (state.kind === 'unknown' ? allowed.length < 2 : !allowed.includes(state.kind))
-    ) {
-      state.kind = null
-      state.createStep = 1
-    }
     for (const [id, category] of Object.entries(state.clarifyCategories)) {
       if (category && !allowed.includes(category)) delete state.clarifyCategories[id]
     }
@@ -546,6 +542,57 @@ export function mountIntakeDrawer(config = {}) {
     render()
   }
 
+  /** Signs in with a one-time link token, then opens the drawer. A link always replaces
+   * the current session: it may be meant for someone else. */
+  async function exchangeLinkToken(token) {
+    if (!token || !otpEnabled) return
+
+    state.session = null
+    state.categories = null
+    storeSession(null)
+    state.intakes = []
+    state.listTotal = 0
+    state.statusCounts = {}
+    state.auth = { step: 'email', email: '', code: '', busy: true, error: '', info: '', linking: true }
+    state.revealed = true
+    storeRevealed(true)
+    if (!state.open) openDrawer()
+    else render()
+
+    try {
+      const response = await fetch(`${apiBase}/browser-auth/exchange`, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          ...csrfHeaders(),
+        },
+        body: JSON.stringify({ token }),
+      })
+      if (response.status === 401) {
+        throw new Error('Ce lien de connexion a expiré ou a déjà servi. Recevez un code par email.')
+      }
+      if (!response.ok) throw new Error(await errorMessage(response, 'Connexion impossible'))
+      const payload = await response.json()
+      state.session = { token: payload.session_token, expiresAt: payload.expires_at }
+      storeSession(state.session)
+      state.auth = { step: 'email', email: '', code: '', busy: false, error: '', info: '' }
+      loadAuthorization()
+      loadIntakes()
+    } catch (error) {
+      state.auth = {
+        step: 'email',
+        email: '',
+        code: '',
+        busy: false,
+        error: error instanceof Error ? error.message : 'Connexion impossible',
+        info: '',
+      }
+      render()
+      focusAuthInput()
+    }
+  }
+
   function toggleFromShortcut() {
     if (!state.revealed) {
       state.revealed = true
@@ -562,13 +609,6 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
-  function resolveCategory() {
-    const allowed = allowedCategories()
-    if (allowed.includes(state.kind)) return state.kind
-    // "Je ne sais pas": file it under an allowed category, qualification will refine it.
-    if (allowed.includes('feature')) return 'feature'
-    return allowed[0] || 'feature'
-  }
 
   function el(tag, attrs = {}, children = []) {
     const node = document.createElement(tag)
@@ -614,34 +654,6 @@ export function mountIntakeDrawer(config = {}) {
     return counts
   }
 
-  function filteredIntakes() {
-    const q = state.search.trim().toLowerCase()
-    return state.intakes.filter((item) => {
-      if (state.statusFilter && item.intake_status !== state.statusFilter) return false
-      if (!q) return true
-      const hay = `${item.intake_title || ''} ${item.intake_body || ''}`.toLowerCase()
-      return hay.includes(q)
-    })
-  }
-
-  function unclearIntakes() {
-    return state.intakes.filter((item) => item.intake_status === 'unclear')
-  }
-
-  function unclearCount() {
-    return state.statusCounts.unclear || unclearIntakes().length
-  }
-
-  function toVerifyIntakes() {
-    return state.intakes.filter(
-      (item) => item.intake_status === 'completed' && !item.intake_verified_at
-    )
-  }
-
-  function toVerifyCount() {
-    return toVerifyIntakes().length
-  }
-
   function canArchive(item) {
     if (!item || item.intake_status === 'archived') {
       return false
@@ -668,8 +680,7 @@ export function mountIntakeDrawer(config = {}) {
     const draft = String(state.clarifyDrafts[intake.intake_id] || '').trim()
     const category = state.clarifyCategories[intake.intake_id] || ''
     if (!draft && !CATEGORIES.includes(category)) {
-      state.clarifyError = 'Ajoutez des détails ou précisez la catégorie'
-      state.expandedClarifyId = intake.intake_id
+      state.clarifyError = 'Écrivez votre réponse avant de l’envoyer'
       render()
       return
     }
@@ -698,8 +709,7 @@ export function mountIntakeDrawer(config = {}) {
       }
       delete state.clarifyDrafts[intake.intake_id]
       delete state.clarifyCategories[intake.intake_id]
-      state.expandedClarifyId = null
-      state.clarifyOk = 'Complément envoyé — l’intake revient en file de qualification'
+      state.clarifyOk = 'Réponse envoyée, la demande repart en traitement'
       saveMemory()
       await loadIntakes()
     } catch (error) {
@@ -725,6 +735,8 @@ export function mountIntakeDrawer(config = {}) {
       state.listTotal = typeof payload.total === 'number' ? payload.total : state.intakes.length
       state.statusCounts = countByStatus(state.intakes)
       state.listError = ''
+      // Opened from "Suivre mes demandes": show what waits on the user, if anything.
+      if (pickTrackFilter) state.trackFilter = actionCount() > 0 ? 'action' : 'progress'
     } catch (error) {
       state.listError = error instanceof Error ? error.message : 'Impossible de charger les intakes'
       state.intakes = []
@@ -732,9 +744,12 @@ export function mountIntakeDrawer(config = {}) {
       state.statusCounts = {}
     } finally {
       state.loadingList = false
+      pickTrackFilter = false
       render()
     }
   }
+
+  let pickTrackFilter = false
 
   async function submitVerify(intake) {
     if (state.verifyingId) return
@@ -758,7 +773,7 @@ export function mountIntakeDrawer(config = {}) {
       if (!response.ok) {
         throw new Error(await errorMessage(response, 'Échec de la vérification'))
       }
-      state.verifyOk = 'Intake marqué comme vérifié'
+      state.verifyOk = 'Validé, merci !'
       await loadIntakes()
     } catch (error) {
       state.verifyError = error instanceof Error ? error.message : 'Échec de la vérification'
@@ -771,8 +786,8 @@ export function mountIntakeDrawer(config = {}) {
 
   async function submitArchive(intake) {
     if (state.archivingId || !canArchive(intake)) return
-    const title = String(intake.intake_title || 'cet intake').trim() || 'cet intake'
-    if (!window.confirm(`Archiver « ${title} » ? Il sera exclu du pipeline.`)) return
+    const title = String(intake.intake_title || 'cette demande').trim() || 'cette demande'
+    if (!window.confirm(`Archiver « ${title} » ? Elle ne sera pas traitée.`)) return
 
     state.archivingId = intake.intake_id
     state.archiveError = ''
@@ -791,9 +806,7 @@ export function mountIntakeDrawer(config = {}) {
       if (!response.ok) {
         throw new Error(await errorMessage(response, 'Échec de l’archivage'))
       }
-      if (state.expandedListId === intake.intake_id) state.expandedListId = null
-      if (state.expandedClarifyId === intake.intake_id) state.expandedClarifyId = null
-      state.archiveOk = 'Intake archivé'
+      state.archiveOk = 'Demande archivée'
       saveMemory()
       await loadIntakes()
     } catch (error) {
@@ -825,27 +838,16 @@ export function mountIntakeDrawer(config = {}) {
     if (state.submitting) return
 
     const body = String(state.bodyDraft || '').trim()
-    const category = resolveCategory()
 
     if (!body) {
       state.createError = 'Les détails sont obligatoires'
       render()
       return
     }
-    if (!state.kind) {
-      state.createError = 'Choisissez d’abord le type d’intake'
-      state.createStep = 1
-      render()
-      return
-    }
 
     const payload = new FormData()
     payload.set('title', '')
-    payload.set('category', category)
     payload.set('body', body)
-    if (state.kind === 'unknown') {
-      payload.set('labels', JSON.stringify(['category-unknown']))
-    }
     payload.set('client_context', JSON.stringify(snapshotClientContext()))
     for (const entry of state.files) {
       payload.append('files', entry.file, entry.file.name)
@@ -868,8 +870,10 @@ export function mountIntakeDrawer(config = {}) {
         throw new Error(await errorMessage(response, 'Échec de la création'))
       }
       await resetCreateForm()
-      state.createOk = 'Intake publié'
-      state.tab = 'list'
+      state.createKind = ''
+      state.trackOk = 'Demande envoyée'
+      state.trackFilter = 'progress'
+      state.tab = 'track'
       saveMemory()
       await loadIntakes()
     } catch (error) {
@@ -881,13 +885,6 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
-  function selectKind(kind) {
-    state.kind = kind
-    state.createStep = 2
-    state.createError = ''
-    saveMemory()
-    render()
-  }
 
   function openDrawer(tab) {
     if (state.closing) return
@@ -1163,6 +1160,7 @@ export function mountIntakeDrawer(config = {}) {
           return !node.classList?.contains('ai2h-intake-capture-overlay')
             && !node.classList?.contains('ai2h-intake-capture-busy')
             && node.id !== 'ai2h-intake-root'
+            && node.id !== TARGET_ROOT_ID
         },
         onCloneNode: (clone) => {
           blankSkippedMedia(clone)
@@ -1308,6 +1306,771 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Targeting mode: point at an element of the page, describe the change.
+  // Only pictures leave the browser (a crop of the element and a view of the
+  // page with the element framed), never the page's code.
+  // ---------------------------------------------------------------------------
+
+  const TARGET_ROOT_ID = 'ai2h-intake-target'
+  const CROP_MARGIN = 24
+  const PAGE_VIEW_MAX_WIDTH = 1600
+  const FRAME_COLOR = '#7c3aed'
+  const QUICK_PHRASES = [
+    'Changer le texte en « … »',
+    'Changer la couleur en …',
+    'Agrandir cet élément',
+    'Déplacer vers …',
+    'Supprimer cet élément',
+  ]
+  const TARGET_BLOCKED_EVENTS = [
+    'pointerdown',
+    'pointerup',
+    'mousedown',
+    'mouseup',
+    'dblclick',
+    'auxclick',
+    'contextmenu',
+    'touchstart',
+    'touchend',
+  ]
+  const IS_MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')
+  const SUBMIT_HINT = IS_MAC ? '⌘↵' : 'Ctrl ↵'
+  const ICONS = {
+    target: ['M12 2v3', 'M12 19v3', 'M2 12h3', 'M19 12h3'],
+    up: ['M12 19V5', 'm6 11 6-6 6 6'],
+    close: ['M18 6 6 18', 'm6 6 12 12'],
+    pencil: ['M4 20h4L19 9l-4-4L4 16z'],
+    bug: ['M9 8a3 3 0 0 1 6 0', 'M12 12v8', 'M3 13h4', 'M17 13h4', 'M5 7l2.5 2', 'M19 7l-2.5 2', 'M5 19l2.5-2', 'M19 19l-2.5-2'],
+    bulb: ['M9 18h6', 'M10 21h4', 'M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.2 1 2V16h5v-.1c0-.8.4-1.5 1-2A6 6 0 0 0 12 3z'],
+    list: ['M4 6h16', 'M4 12h16', 'M4 18h10'],
+    region: ['M4 8V4h4', 'M16 4h4v4', 'M20 16v4h-4', 'M8 20H4v-4'],
+    external: ['M14 4h6v6', 'M20 4 10 14', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],
+  }
+
+  /** Target icon: crosshair paths plus two circles. */
+  function targetIcon(attrs = {}) {
+    const node = svgIcon(ICONS.target, attrs)
+    const ns = 'http://www.w3.org/2000/svg'
+    for (const r of [7, 2.5]) {
+      const circle = document.createElementNS(ns, 'circle')
+      circle.setAttribute('cx', '12')
+      circle.setAttribute('cy', '12')
+      circle.setAttribute('r', String(r))
+      node.append(circle)
+    }
+    return node
+  }
+
+  let targeting = null
+  let targetSeq = 0
+
+  function truncate(text, max) {
+    return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text
+  }
+
+  /** What the user sees for an element: its visible text, else a plain-language kind. */
+  function elementLabel(node) {
+    if (!(node instanceof Element)) return 'Zone dessinée'
+    const text = (
+      (node instanceof HTMLElement ? node.innerText : node.textContent) ||
+      node.getAttribute('aria-label') ||
+      node.getAttribute('alt') ||
+      node.getAttribute('title') ||
+      node.getAttribute('placeholder') ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (text) return `« ${truncate(text, 48)} »`
+    const tag = node.tagName.toLowerCase()
+    if (tag === 'img' || tag === 'picture') return 'Image'
+    if (tag === 'svg' || node.closest('svg')) return 'Icône'
+    if (tag === 'video') return 'Vidéo'
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return 'Champ de formulaire'
+    if (tag === 'button') return 'Bouton'
+    if (tag === 'a') return 'Lien'
+    return 'Bloc'
+  }
+
+  function isOwnNode(node) {
+    return (
+      node instanceof Element &&
+      Boolean(node.closest(`#${TARGET_ROOT_ID}, #ai2h-intake-root, .ai2h-intake-capture-overlay`))
+    )
+  }
+
+  function isTargetable(node) {
+    return (
+      node instanceof Element &&
+      node !== document.body &&
+      node !== document.documentElement &&
+      !isOwnNode(node)
+    )
+  }
+
+  /** Viewport rectangle of the current hover or selection. */
+  function currentTargetRect() {
+    if (!targeting) return null
+    const selected = targeting.selected
+    if (selected?.region) {
+      return {
+        left: selected.region.x - window.scrollX,
+        top: selected.region.y - window.scrollY,
+        width: selected.region.width,
+        height: selected.region.height,
+      }
+    }
+    const node = selected ? selected.node : targeting.hovered
+    if (!node || !node.isConnected) return null
+    const rect = node.getBoundingClientRect()
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+  }
+
+  function drawTargetFrame() {
+    if (!targeting) return
+    const { box, label } = targeting
+    const rect = currentTargetRect()
+    if (!rect || rect.width < 1 || rect.height < 1) {
+      box.hidden = true
+      label.hidden = true
+      return
+    }
+    const pad = 4
+    box.hidden = false
+    box.classList.toggle('is-selected', Boolean(targeting.selected))
+    box.style.left = `${rect.left - pad}px`
+    box.style.top = `${rect.top - pad}px`
+    box.style.width = `${rect.width + pad * 2}px`
+    box.style.height = `${rect.height + pad * 2}px`
+
+    if (targeting.selected) {
+      label.hidden = true
+    } else {
+      label.hidden = false
+      label.textContent = elementLabel(targeting.hovered)
+      const above = rect.top - pad - 34
+      label.style.left = `${Math.max(8, Math.min(rect.left - pad, window.innerWidth - 320))}px`
+      label.style.top = `${above >= 8 ? above : rect.top + rect.height + pad + 6}px`
+    }
+    positionPopover()
+  }
+
+  function scheduleTargetFrame() {
+    if (!targeting || targeting.frame) return
+    targeting.frame = requestAnimationFrame(() => {
+      if (!targeting) return
+      targeting.frame = 0
+      drawTargetFrame()
+    })
+  }
+
+  function positionPopover() {
+    const pop = targeting?.popover
+    if (!pop) return
+    const rect = currentTargetRect()
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const gap = 16
+    const edge = 12
+    const width = pop.offsetWidth
+    const height = pop.offsetHeight
+    let left
+    let top
+    if (!rect) {
+      left = (vw - width) / 2
+      top = (vh - height) / 2
+    } else if (rect.left + rect.width + gap + width <= vw - edge) {
+      left = rect.left + rect.width + gap
+      top = rect.top
+    } else if (rect.left - gap - width >= edge) {
+      left = rect.left - gap - width
+      top = rect.top
+    } else {
+      left = rect.left + rect.width / 2 - width / 2
+      top =
+        rect.top + rect.height + gap + height <= vh - edge
+          ? rect.top + rect.height + gap
+          : rect.top - gap - height
+    }
+    pop.style.left = `${Math.round(Math.max(edge, Math.min(left, vw - width - edge)))}px`
+    pop.style.top = `${Math.round(Math.max(edge, Math.min(top, vh - height - edge)))}px`
+  }
+
+  function renderTargetToolbar() {
+    if (!targeting) return
+    const compose = Boolean(targeting.selected)
+    const count = state.targets.length
+    const hint = (key, text) =>
+      el('span', { className: 'ai2h-intake-target__hint' }, [
+        el('kbd', { text: key }),
+        el('span', { text }),
+      ])
+    targeting.toolbar.replaceChildren(
+      ...[
+      targetIcon({ class: 'ai2h-intake-target__icon' }),
+      el('span', {
+        className: 'ai2h-intake-target__title',
+        text: compose ? 'Décrivez le changement' : 'Cliquez sur l’élément à modifier',
+      }),
+      el('span', { className: 'ai2h-intake-target__sep' }),
+      compose ? null : hint('↑', 'Élément parent'),
+      hint('Échap', compose ? 'Annuler' : 'Quitter'),
+      compose
+        ? null
+        : el('button', {
+            type: 'button',
+            className: 'ai2h-intake-target__btn',
+            text: 'Dessiner une zone',
+            onClick: drawTargetRegion,
+          }),
+      count > 0
+        ? el('button', {
+            type: 'button',
+            className: 'ai2h-intake-target__btn ai2h-intake-target__btn--primary',
+            text: `Terminer · ${count}`,
+            onClick: () => finishTargeting(),
+          })
+        : null,
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ai2h-intake-target__close',
+          'aria-label': 'Quitter le ciblage',
+          title: 'Quitter',
+          onClick: () => stopTargeting(),
+        },
+        [svgIcon(ICONS.close)]
+      ),
+      ].filter(Boolean)
+    )
+  }
+
+  function onTargetMove(event) {
+    if (!targeting || targeting.selected || targeting.drawing) return
+    const node = event.target
+    if (!isTargetable(node)) return
+    if (node === targeting.hovered) return
+    targeting.hovered = node
+    targeting.children = []
+    drawTargetFrame()
+  }
+
+  function onTargetBlock(event) {
+    if (!targeting || targeting.drawing || isOwnNode(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.stopImmediatePropagation()
+  }
+
+  function onTargetClick(event) {
+    if (!targeting || targeting.drawing || isOwnNode(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
+    event.stopImmediatePropagation()
+    if (targeting.selected) return
+    const node = isTargetable(event.target) ? event.target : targeting.hovered
+    if (node) selectTarget({ node })
+  }
+
+  function onTargetKey(event) {
+    if (!targeting || targeting.drawing) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      if (targeting.selected) backToHover()
+      else stopTargeting()
+      return
+    }
+    if (targeting.selected) {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault()
+        addTarget({ finish: true })
+      }
+      return
+    }
+    if (event.key === 'ArrowUp' && targeting.hovered) {
+      const parent = targeting.hovered.parentElement
+      if (isTargetable(parent)) {
+        event.preventDefault()
+        targeting.children.push(targeting.hovered)
+        targeting.hovered = parent
+        drawTargetFrame()
+      }
+    } else if (event.key === 'ArrowDown' && targeting.children.length > 0) {
+      event.preventDefault()
+      targeting.hovered = targeting.children.pop()
+      drawTargetFrame()
+    } else if (event.key === 'Enter' && targeting.hovered) {
+      event.preventDefault()
+      selectTarget({ node: targeting.hovered })
+    }
+  }
+
+  function startTargeting() {
+    if (targeting || state.capturing) return
+    state.menuOpen = false
+    state.open = false
+    state.closing = false
+    state.targeting = true
+    render()
+    // Fetch the rendering library while the user is still pointing.
+    loadScreenshotLib().catch(() => {})
+
+    const box = el('div', { className: 'ai2h-intake-target__box', hidden: 'true' })
+    const label = el('div', { className: 'ai2h-intake-target__label', hidden: 'true' })
+    const toolbar = el('div', {
+      className: 'ai2h-intake-target__toolbar',
+      role: 'toolbar',
+      'aria-label': 'Mode ciblage',
+    })
+    const root = el('div', { id: TARGET_ROOT_ID, className: 'ai2h-intake-target' }, [box, label, toolbar])
+    document.body.append(root)
+
+    targeting = {
+      root,
+      box,
+      label,
+      toolbar,
+      popover: null,
+      hovered: null,
+      children: [],
+      selected: null,
+      drawing: false,
+      frame: 0,
+    }
+    renderTargetToolbar()
+    document.documentElement.classList.add('ai2h-intake-targeting')
+    window.addEventListener('mousemove', onTargetMove, true)
+    for (const type of TARGET_BLOCKED_EVENTS) {
+      window.addEventListener(type, onTargetBlock, { capture: true, passive: false })
+    }
+    window.addEventListener('click', onTargetClick, true)
+    window.addEventListener('keydown', onTargetKey, true)
+    window.addEventListener('scroll', scheduleTargetFrame, true)
+    window.addEventListener('resize', scheduleTargetFrame)
+  }
+
+  function stopTargeting() {
+    if (!targeting) return
+    if (targeting.frame) cancelAnimationFrame(targeting.frame)
+    if (targeting.selected?.cropUrl) URL.revokeObjectURL(targeting.selected.cropUrl)
+    targeting.popoverObserver?.disconnect()
+    targeting.root.remove()
+    targeting = null
+    document.documentElement.classList.remove('ai2h-intake-targeting')
+    window.removeEventListener('mousemove', onTargetMove, true)
+    for (const type of TARGET_BLOCKED_EVENTS) {
+      window.removeEventListener(type, onTargetBlock, { capture: true })
+    }
+    window.removeEventListener('click', onTargetClick, true)
+    window.removeEventListener('keydown', onTargetKey, true)
+    window.removeEventListener('scroll', scheduleTargetFrame, true)
+    window.removeEventListener('resize', scheduleTargetFrame)
+    state.targeting = false
+    render()
+  }
+
+  function finishTargeting() {
+    stopTargeting()
+    state.tab = 'create'
+    state.targetError = ''
+    openDrawer('create')
+  }
+
+  async function drawTargetRegion() {
+    if (!targeting || targeting.drawing) return
+    targeting.drawing = true
+    targeting.hovered = null
+    targeting.root.hidden = true
+    let rect = null
+    try {
+      rect = await selectRegion()
+    } finally {
+      if (targeting) {
+        targeting.drawing = false
+        targeting.root.hidden = false
+      }
+    }
+    if (!targeting) return
+    if (!rect || rect.width < 8 || rect.height < 8) {
+      drawTargetFrame()
+      return
+    }
+    selectTarget({
+      region: {
+        x: rect.x + window.scrollX,
+        y: rect.y + window.scrollY,
+        width: rect.width,
+        height: rect.height,
+      },
+    })
+  }
+
+  function canvasToFile(canvas, name) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (!blob) reject(new Error('Impossible d’exporter la capture'))
+        else resolve(new File([blob], name, { type: 'image/png' }))
+      }, 'image/png')
+    })
+  }
+
+  /**
+   * One capture of the visible page. The element crop (element + margin, cut to
+   * the viewport) comes from it, then the page view is scaled down and the
+   * element framed on it.
+   */
+  async function captureTarget(rect) {
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const full = await captureRegionCanvas({ x: 0, y: 0, width: vw, height: vh })
+    const sx = full.width / vw
+    const sy = full.height / vh
+
+    const x0 = Math.max(0, rect.left - CROP_MARGIN)
+    const y0 = Math.max(0, rect.top - CROP_MARGIN)
+    const x1 = Math.min(vw, rect.left + rect.width + CROP_MARGIN)
+    const y1 = Math.min(vh, rect.top + rect.height + CROP_MARGIN)
+    const crop = cropCanvas(
+      full,
+      Math.round(x0 * sx),
+      Math.round(y0 * sy),
+      Math.max(4, Math.round((x1 - x0) * sx)),
+      Math.max(4, Math.round((y1 - y0) * sy))
+    )
+
+    const ratio = Math.min(1, PAGE_VIEW_MAX_WIDTH / full.width)
+    const page = document.createElement('canvas')
+    page.width = Math.round(full.width * ratio)
+    page.height = Math.round(full.height * ratio)
+    const ctx = page.getContext('2d')
+    if (!ctx) throw new Error('Impossible de créer le canevas de capture')
+    ctx.drawImage(full, 0, 0, page.width, page.height)
+    const fx = sx * ratio
+    const fy = sy * ratio
+    const line = Math.max(2, Math.round(3 * fx))
+    ctx.strokeStyle = FRAME_COLOR
+    ctx.lineWidth = line
+    ctx.strokeRect(
+      Math.round((rect.left - 4) * fx),
+      Math.round((rect.top - 4) * fy),
+      Math.round((rect.width + 8) * fx),
+      Math.round((rect.height + 8) * fy)
+    )
+    return { crop, page }
+  }
+
+  function selectTarget({ node = null, region = null }) {
+    if (!targeting) return
+    targeting.selected = {
+      node,
+      region,
+      label: region ? 'Zone dessinée' : elementLabel(node),
+      crop: null,
+      page: null,
+      cropUrl: '',
+      captureError: '',
+      capturing: true,
+      capture: null,
+    }
+    const selected = targeting.selected
+    const rect = currentTargetRect()
+    renderTargetToolbar()
+    drawTargetFrame()
+    openTargetPopover()
+
+    selected.capture = (async () => {
+      try {
+        if (!rect) throw new Error('Élément introuvable')
+        const { crop, page } = await captureTarget(rect)
+        const n = state.targets.length + 1
+        selected.crop = await canvasToFile(crop, `target-${n}-element.png`)
+        selected.page = await canvasToFile(page, `target-${n}-page.png`)
+        selected.cropUrl = URL.createObjectURL(selected.crop)
+      } catch (error) {
+        if (error && error.name === 'AbortError') {
+          selected.captureError = 'Capture annulée. La demande partira sans image.'
+        } else {
+          const message = error instanceof Error ? error.message : 'Échec de la capture'
+          selected.captureError = `Capture impossible (${message}). La demande partira sans image.`
+        }
+      } finally {
+        selected.capturing = false
+        if (targeting?.selected === selected) renderPopoverShot()
+      }
+    })()
+  }
+
+  function backToHover() {
+    if (!targeting) return
+    if (targeting.selected?.cropUrl) URL.revokeObjectURL(targeting.selected.cropUrl)
+    targeting.selected = null
+    targeting.popoverObserver?.disconnect()
+    targeting.popoverObserver = null
+    targeting.popover?.remove()
+    targeting.popover = null
+    renderTargetToolbar()
+    drawTargetFrame()
+  }
+
+  function renderPopoverShot() {
+    const selected = targeting?.selected
+    const shot = targeting?.popover?.querySelector('.ai2h-intake-pop__shot')
+    if (!selected || !shot) return
+    if (selected.capturing) {
+      shot.replaceChildren(el('span', { className: 'ai2h-intake-pop__muted', text: 'Capture en cours…' }))
+    } else if (selected.cropUrl) {
+      shot.replaceChildren(el('img', { src: selected.cropUrl, alt: `Capture de ${selected.label}` }))
+    } else {
+      shot.replaceChildren(
+        el('span', { className: 'ai2h-intake-pop__muted', text: selected.captureError || 'Pas de capture' })
+      )
+    }
+    positionPopover()
+  }
+
+  function insertPhrase(textarea, phrase) {
+    const start = textarea.selectionStart ?? textarea.value.length
+    const end = textarea.selectionEnd ?? start
+    const before = textarea.value.slice(0, start)
+    let prefix = ''
+    if (before.trim()) {
+      prefix = /[.!?…»]\s*$/.test(before) ? (/\s$/.test(before) ? '' : ' ') : '. '
+    }
+    const inserted = `${prefix}${phrase}`
+    textarea.setRangeText(inserted, start, end, 'end')
+    textarea.focus()
+    // Select the placeholder so typing replaces it.
+    const hole = inserted.indexOf('…')
+    if (hole >= 0) textarea.setSelectionRange(start + hole, start + hole + 1)
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  function openTargetPopover() {
+    if (!targeting?.selected) return
+    targeting.popover?.remove()
+    const selected = targeting.selected
+    const error = el('p', { className: 'ai2h-intake-pop__error', hidden: 'true' })
+    const textarea = el('textarea', {
+      id: 'ai2h-intake-target-desc',
+      rows: '3',
+      placeholder: 'Ex. : mettre ce bouton en vert',
+      onInput: () => {
+        error.hidden = true
+      },
+    })
+    const addBtn = el('button', {
+      type: 'button',
+      className: 'ai2h-intake-pop__btn ai2h-intake-pop__btn--primary',
+      onClick: () => addTarget({ finish: true }),
+    }, [el('span', { text: 'Ajouter' }), el('kbd', { text: SUBMIT_HINT })])
+    const moreBtn = el('button', {
+      type: 'button',
+      className: 'ai2h-intake-pop__btn',
+      text: '+ Autre élément',
+      onClick: () => addTarget({ finish: false }),
+    })
+
+    const pop = el('div', { className: 'ai2h-intake-pop', role: 'dialog', 'aria-label': 'Décrire le changement' }, [
+      el('div', { className: 'ai2h-intake-pop__head' }, [
+        el('span', { className: 'ai2h-intake-pop__label', text: selected.label }),
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-pop__link',
+          text: 'Changer',
+          onClick: backToHover,
+        }),
+      ]),
+      el('div', { className: 'ai2h-intake-pop__shot' }),
+      el('label', { className: 'ai2h-intake-pop__field', for: 'ai2h-intake-target-desc' }, [
+        el('span', { text: 'Que faut-il changer ?' }),
+      ]),
+      textarea,
+      el('div', { className: 'ai2h-intake-pop__phrases' }, [
+        el('span', { className: 'ai2h-intake-pop__caption', text: 'Phrases rapides · cliquez pour insérer' }),
+        el(
+          'div',
+          { className: 'ai2h-intake-pop__chips' },
+          QUICK_PHRASES.map((phrase) =>
+            el('button', {
+              type: 'button',
+              className: 'ai2h-intake-pop__chip',
+              text: `+ ${phrase.replace(/\s*« … »|\s*…$/, '…')}`,
+              onMousedown: (event) => event.preventDefault(),
+              onClick: () => insertPhrase(textarea, phrase),
+            })
+          )
+        ),
+      ]),
+      error,
+      el('div', { className: 'ai2h-intake-pop__actions' }, [moreBtn, addBtn]),
+    ])
+    targeting.popover = pop
+    targeting.root.append(pop)
+    // The preview image and error line change the height: keep it on screen.
+    if ('ResizeObserver' in window) {
+      targeting.popoverObserver?.disconnect()
+      targeting.popoverObserver = new ResizeObserver(() => positionPopover())
+      targeting.popoverObserver.observe(pop)
+    }
+    targeting.popoverParts = { textarea, error, addBtn, moreBtn }
+    renderPopoverShot()
+    positionPopover()
+    requestAnimationFrame(() => textarea.focus())
+  }
+
+  async function addTarget({ finish }) {
+    if (!targeting?.selected || targeting.adding) return
+    const selected = targeting.selected
+    const { textarea, error, addBtn, moreBtn } = targeting.popoverParts
+    const desc = textarea.value.trim()
+    if (!desc) {
+      error.textContent = 'Décrivez le changement avant de l’ajouter.'
+      error.hidden = false
+      textarea.focus()
+      return
+    }
+    targeting.adding = true
+    addBtn.disabled = true
+    moreBtn.disabled = true
+    if (selected.capturing) addBtn.firstChild.textContent = 'Capture…'
+    try {
+      await selected.capture
+    } finally {
+      if (targeting) targeting.adding = false
+    }
+    if (!targeting || targeting.selected !== selected) return
+
+    state.targets.push({
+      id: `target-${Date.now()}-${++targetSeq}`,
+      label: selected.label,
+      desc,
+      crop: selected.crop,
+      page: selected.page,
+      cropUrl: selected.cropUrl,
+      captureError: selected.captureError,
+      pageUrl: location.href,
+    })
+    selected.cropUrl = '' // now owned by the target
+    if (finish) {
+      finishTargeting()
+    } else {
+      backToHover()
+    }
+  }
+
+  function removeTarget(id) {
+    const target = state.targets.find((item) => item.id === id)
+    if (target?.cropUrl) URL.revokeObjectURL(target.cropUrl)
+    state.targets = state.targets.filter((item) => item.id !== id)
+    if (state.targetEditId === id) state.targetEditId = null
+    render()
+  }
+
+  function clearTargets() {
+    for (const target of state.targets) {
+      if (target.cropUrl) URL.revokeObjectURL(target.cropUrl)
+    }
+    state.targets = []
+    state.targetContext = ''
+    state.groupTargets = false
+    state.targetEditId = null
+  }
+
+  function targetBody(target, index, files) {
+    const names = files.map((file) => file.name).join(', ')
+    const where = target.label === 'Zone dessinée' ? 'Zone dessinée sur la page' : `Élément ciblé : ${target.label}`
+    return `${target.desc}\n\n${where}${names ? ` (captures : ${names})` : ''}.`
+  }
+
+  function targetFiles(target, index) {
+    const files = []
+    if (target.crop) files.push(new File([target.crop], `target-${index}-element.png`, { type: 'image/png' }))
+    if (target.page) files.push(new File([target.page], `target-${index}-page.png`, { type: 'image/png' }))
+    return files
+  }
+
+  /** Builds the requests to send: one per change, or one for all when grouped. */
+  function targetRequests() {
+    const context = state.targetContext.trim()
+    const contextBlock = context ? `\n\nContexte : ${context}` : ''
+    if (state.groupTargets && state.targets.length > 1) {
+      const files = []
+      const parts = state.targets.map((target, i) => {
+        const own = targetFiles(target, i + 1)
+        files.push(...own)
+        return `${i + 1}. ${targetBody(target, i + 1, own)}`
+      })
+      return [
+        {
+          title: `${state.targets.length} changements sur la page`,
+          ids: state.targets.map((target) => target.id),
+          body: `${parts.join('\n\n')}${contextBlock}`,
+          files,
+          pageUrl: state.targets[0].pageUrl,
+        },
+      ]
+    }
+    return state.targets.map((target) => {
+      const files = targetFiles(target, 1)
+      return {
+        title: truncate(target.desc.replace(/\s+/g, ' ').trim(), 80),
+        ids: [target.id],
+        body: `${targetBody(target, 1, files)}${contextBlock}`,
+        files,
+        pageUrl: target.pageUrl,
+      }
+    })
+  }
+
+  async function submitTargets() {
+    if (state.sendingTargets || state.targets.length === 0) return
+    state.sendingTargets = true
+    state.targetError = ''
+    render()
+
+    let sent = 0
+    try {
+      for (const request of targetRequests()) {
+        const payload = new FormData()
+        payload.set('title', request.title)
+        payload.set('body', request.body)
+        payload.set(
+          'client_context',
+          JSON.stringify({ ...snapshotClientContext(), page_url: request.pageUrl })
+        )
+        for (const file of request.files) payload.append('files', file, file.name)
+        const response = await apiFetch(`${apiBase}/intakes`, {
+          method: 'POST',
+          headers: { ...csrfHeaders() },
+          body: payload,
+        })
+        if (!response.ok) throw new Error(await errorMessage(response, 'Échec de l’envoi'))
+        // Drop what is sent, so a retry after an error does not send it twice.
+        for (const id of request.ids) {
+          const target = state.targets.find((item) => item.id === id)
+          if (target?.cropUrl) URL.revokeObjectURL(target.cropUrl)
+        }
+        state.targets = state.targets.filter((item) => !request.ids.includes(item.id))
+        sent += 1
+      }
+      clearTargets()
+      state.trackOk = sent > 1 ? `${sent} demandes envoyées` : 'Demande envoyée'
+      state.trackFilter = 'progress'
+      state.tab = 'track'
+      saveMemory()
+      await loadIntakes()
+    } catch (error) {
+      state.targetError = error instanceof Error ? error.message : 'Échec de l’envoi'
+      if (sent > 0) state.targetError = `${sent} envoyée(s). ${state.targetError}`
+    } finally {
+      state.sendingTargets = false
+      render()
+    }
+  }
+
   function svgIcon(paths, attrs = {}) {
     const ns = 'http://www.w3.org/2000/svg'
     const node = document.createElementNS(ns, 'svg')
@@ -1423,102 +2186,46 @@ export function mountIntakeDrawer(config = {}) {
     ])
   }
 
-  function renderCreateStepKind() {
-    const options = [
-      {
-        kind: 'feature',
-        title: 'Fonctionnalité',
-        hint: 'Une idée, une amélioration, un besoin produit',
-      },
-      {
-        kind: 'bug',
-        title: 'Bug',
-        hint: 'Quelque chose ne fonctionne pas comme prévu',
-      },
-      {
-        kind: 'ui',
-        title: 'Interface',
-        hint: 'Un ajustement de design, d’ergonomie ou de texte',
-      },
-      {
-        kind: 'unknown',
-        title: 'Je ne sais pas',
-        hint: 'Pas sûr · on tranchera plus tard',
-      },
-    ].filter((option) =>
-      option.kind === 'unknown'
-        ? allowedCategories().length > 1
-        : allowedCategories().includes(option.kind)
-    )
 
-    return el('div', { className: 'ai2h-intake-step' }, [
-      el('p', {
-        className: 'ai2h-intake-step__eyebrow',
-        text: 'Étape 1 sur 2',
-      }),
-      el('h3', {
-        className: 'ai2h-intake-step__title',
-        text: 'De quel type d’intake s’agit-il ?',
-      }),
-      el('p', {
-        className: 'ai2h-intake-step__lead',
-        text: 'Choisissez une option pour continuer.',
-      }),
-      el(
-        'div',
-        { className: 'ai2h-intake-kind-grid', role: 'group', 'aria-label': 'Type d’intake' },
-        options.map((option) =>
-          el('button', {
-            type: 'button',
-            className: `ai2h-intake-kind${state.kind === option.kind ? ' is-selected' : ''}`,
-            onClick: () => selectKind(option.kind),
-          }, [
-            el('span', { className: 'ai2h-intake-kind__title', text: option.title }),
-            el('span', { className: 'ai2h-intake-kind__hint', text: option.hint }),
-          ])
-        )
-      ),
-    ])
+  const CREATE_COPY = {
+    '': {
+      title: 'Nouvelle demande',
+      lead: 'Bug, idée ou ajustement : décrivez-le, on s’occupe de le classer.',
+      placeholder: 'Que faut-il faire ou corriger ?',
+    },
+    bug: {
+      title: 'Signaler un problème',
+      lead: 'Dites ce que vous faisiez, ce qui s’est passé et ce que vous attendiez.',
+      placeholder: 'Ex. : le formulaire de contact ne part pas quand je clique sur Envoyer',
+    },
+    idea: {
+      title: 'Proposer une idée',
+      lead: 'Décrivez la fonctionnalité qui manque et à quoi elle servirait.',
+      placeholder: 'Ex. : pouvoir filtrer les ateliers par date',
+    },
   }
 
-  function renderCreateStepDetails() {
-    const kindLabel =
-      state.kind === 'bug'
-        ? 'Bug'
-        : state.kind === 'ui'
-          ? 'Interface'
-          : state.kind === 'unknown'
-            ? 'Je ne sais pas'
-            : 'Fonctionnalité'
-
-    const singleCategory = allowedCategories().length === 1
-
+  function renderCreateForm() {
+    const copy = CREATE_COPY[state.createKind] || CREATE_COPY['']
     return el('div', { className: 'ai2h-intake-step' }, [
-      el('div', { className: 'ai2h-intake-step__bar' }, [
-        singleCategory ? null : el('button', {
+      el(
+        'button',
+        {
           type: 'button',
-          className: 'ai2h-intake-back',
-          text: '← Type',
-                          onClick: () => {
-                            state.createStep = 1
-                            state.createError = ''
-                            saveMemory()
-                            render()
-                          },
-        }),
-        el('p', {
-          className: 'ai2h-intake-step__eyebrow',
-          text: singleCategory ? kindLabel : 'Étape 2 sur 2 · ' + kindLabel,
-        }),
-      ]),
-      el('h3', {
-        className: 'ai2h-intake-step__title',
-        text: 'Décrivez et illustrez',
-      }),
-      el('p', {
-        className: 'ai2h-intake-step__lead',
-        text: 'Plus c’est clair, plus on avance vite.',
-      }),
+          className: 'ai2h-intake-pointcard',
+          onClick: () => startTargeting(),
+        },
+        [
+          el('span', { className: 'ai2h-intake-pointcard__icon' }, [targetIcon()]),
+          el('span', { className: 'ai2h-intake-pointcard__text' }, [
+            el('strong', { text: 'Pointer un élément de la page' }),
+            el('span', { text: 'Cliquez sur ce qu’il faut changer, on le capture pour vous.' }),
+          ]),
+          el('kbd', { className: 'ai2h-intake-pointcard__kbd', text: 'C' }),
+        ]
+      ),
+      el('h3', { className: 'ai2h-intake-step__title', text: copy.title }),
+      el('p', { className: 'ai2h-intake-step__lead', text: copy.lead }),
       el('form', { className: 'ai2h-intake-create-form', onSubmit: submitCreate }, [
         el('div', { className: 'ai2h-intake-field' }, [
           el('label', { text: 'Détails', for: 'ai2h-intake-body' }),
@@ -1526,7 +2233,7 @@ export function mountIntakeDrawer(config = {}) {
             id: 'ai2h-intake-body',
             name: 'body',
             required: 'true',
-            placeholder: 'Que faut-il faire ou corriger ?',
+            placeholder: copy.placeholder,
             value: state.bodyDraft,
             onInput: (event) => {
               state.bodyDraft = event.currentTarget.value
@@ -1538,18 +2245,155 @@ export function mountIntakeDrawer(config = {}) {
         state.createError
           ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.createError })
           : null,
-        state.createOk
-          ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--ok', text: state.createOk })
-          : null,
         el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--publish' }, [
           el('button', {
             className: 'ai2h-intake-btn ai2h-intake-btn--primary ai2h-intake-btn--block',
             type: 'submit',
-            text: state.submitting ? 'Publication…' : 'Publier',
+            text: state.submitting ? 'Envoi…' : 'Envoyer',
             disabled: state.submitting ? 'true' : undefined,
           }),
         ]),
       ]),
+    ])
+  }
+
+  function renderTargetItem(target) {
+    const editing = state.targetEditId === target.id
+    return el('article', { className: 'ai2h-intake-change' }, [
+      el('div', { className: 'ai2h-intake-change__shot' }, [
+        target.cropUrl
+          ? el('img', { src: target.cropUrl, alt: `Capture de ${target.label}` })
+          : el('span', { text: 'Sans image' }),
+      ]),
+      el('div', { className: 'ai2h-intake-change__body' }, [
+        el('span', { className: 'ai2h-intake-change__label', text: target.label }),
+        editing
+          ? el('textarea', {
+              className: 'ai2h-intake-change__edit',
+              'aria-label': 'Modifier la description',
+              rows: '3',
+              value: target.desc,
+              onInput: (event) => {
+                target.desc = event.currentTarget.value
+              },
+            })
+          : el('p', { className: 'ai2h-intake-change__desc', text: target.desc }),
+        target.captureError
+          ? el('p', { className: 'ai2h-intake-change__warn', text: target.captureError })
+          : null,
+      ]),
+      el('div', { className: 'ai2h-intake-change__tools' }, [
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'ai2h-intake-iconbtn',
+            'aria-label': editing ? 'Terminer la modification' : 'Modifier la description',
+            title: editing ? 'Terminer' : 'Modifier',
+            onClick: () => {
+              if (editing) {
+                target.desc = target.desc.trim() || target.desc
+                state.targetEditId = null
+              } else {
+                state.targetEditId = target.id
+              }
+              render()
+            },
+          },
+          [svgIcon(editing ? ['M5 12l5 5 9-10'] : ICONS.pencil)]
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'ai2h-intake-iconbtn',
+            'aria-label': 'Retirer ce changement',
+            title: 'Retirer',
+            onClick: () => removeTarget(target.id),
+          },
+          [svgIcon(ICONS.close)]
+        ),
+      ]),
+    ])
+  }
+
+  function renderTargetsRecap() {
+    const count = state.targets.length
+    const grouped = state.groupTargets && count > 1
+    const sendLabel = state.sendingTargets
+      ? 'Envoi…'
+      : count === 1 || grouped
+        ? 'Envoyer la demande'
+        : `Envoyer ${count} demandes`
+    return el('div', { className: 'ai2h-intake-step' }, [
+      el('h3', {
+        className: 'ai2h-intake-step__title',
+        text: count === 1 ? '1 changement sur cette page' : `${count} changements sur cette page`,
+      }),
+      el('p', {
+        className: 'ai2h-intake-step__lead',
+        text: grouped
+          ? 'Relisez avant d’envoyer. Ils partiront en une seule demande.'
+          : 'Relisez avant d’envoyer. Chaque changement devient une demande.',
+      }),
+      el('div', { className: 'ai2h-intake-list' }, state.targets.map(renderTargetItem)),
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ai2h-intake-ghost',
+          onClick: () => startTargeting(),
+        },
+        [targetIcon(), el('span', { text: 'Cibler un autre élément' })]
+      ),
+      el('div', { className: 'ai2h-intake-field' }, [
+        el('label', { text: 'Contexte commun (facultatif)', for: 'ai2h-intake-target-context' }),
+        el('textarea', {
+          id: 'ai2h-intake-target-context',
+          className: 'ai2h-intake-textarea--short',
+          placeholder: 'Ex. : pour la campagne de printemps',
+          value: state.targetContext,
+          onInput: (event) => {
+            state.targetContext = event.currentTarget.value
+          },
+        }),
+      ]),
+      count > 1
+        ? el('label', { className: 'ai2h-intake-check' }, [
+            el('input', {
+              type: 'checkbox',
+              checked: state.groupTargets ? 'true' : undefined,
+              onChange: (event) => {
+                state.groupTargets = event.currentTarget.checked
+                render()
+              },
+            }),
+            el('span', { text: 'Regrouper en une seule demande' }),
+          ])
+        : null,
+      state.targetError
+        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.targetError })
+        : null,
+      el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--publish' }, [
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-btn ai2h-intake-btn--primary ai2h-intake-btn--block',
+          text: sendLabel,
+          disabled: state.sendingTargets ? 'true' : undefined,
+          onClick: submitTargets,
+        }),
+      ]),
+      el('button', {
+        type: 'button',
+        className: 'ai2h-intake-textbtn',
+        text: 'Tout annuler',
+        disabled: state.sendingTargets ? 'true' : undefined,
+        onClick: () => {
+          if (!window.confirm('Retirer tous les changements ciblés ?')) return
+          clearTargets()
+          render()
+        },
+      }),
     ])
   }
 
@@ -1572,7 +2416,7 @@ export function mountIntakeDrawer(config = {}) {
     }
     return el('p', {
       className: 'ai2h-intake-empty',
-      text: 'Votre compte n’est autorisé sur aucun type d’intake.',
+      text: 'Votre compte ne peut pas encore envoyer de demandes.',
     })
   }
 
@@ -1581,26 +2425,10 @@ export function mountIntakeDrawer(config = {}) {
     return el('div', { className: `ai2h-intake-panel${state.tab === 'create' ? ' is-active' : ''}` }, [
       !canCreate
         ? renderCreateAccess()
-        : state.createStep === 1
-          ? renderCreateStepKind()
-          : renderCreateStepDetails(),
+        : state.targets.length > 0
+          ? renderTargetsRecap()
+          : renderCreateForm(),
     ])
-  }
-
-  const STATUS_LABELS = {
-    received: 'reçu',
-    unclear: 'à clarifier',
-    scoped: 'scopé',
-    qualified: 'qualifié',
-    completed: 'complété',
-    failed: 'échec',
-    archived: 'archivé',
-  }
-
-  const SCOPE_STATUS_LABELS = {
-    open: 'en attente',
-    processing: 'en cours',
-    closed: 'fermé',
   }
 
   const SCOPE_PIPELINE_LABELS = {
@@ -1631,18 +2459,6 @@ export function mountIntakeDrawer(config = {}) {
     implemented: 'implémenté',
   }
 
-  const CATEGORY_OPTION_LABELS = {
-    feature: 'Fonctionnalité',
-    bug: 'Bug',
-    ui: 'Interface',
-  }
-
-  const CATEGORY_LABELS = {
-    feature: 'fonctionnalité',
-    bug: 'bug',
-    ui: 'interface',
-  }
-
   function pipelineStepLabel(item) {
     if (item.intake_category === 'bug' && item.intake_bug_pipeline_status) {
       return (
@@ -1660,24 +2476,6 @@ export function mountIntakeDrawer(config = {}) {
     return (
       SCOPE_PIPELINE_LABELS[scope.scope_pipeline_status] || scope.scope_pipeline_status
     )
-  }
-
-  function statusDisplay(item) {
-    if (item.intake_status === 'completed' || item.intake_status === 'failed') {
-      return STATUS_LABELS[item.intake_status]
-    }
-
-    const step = pipelineStepLabel(item)
-    if (step) return `en cours · ${step}`
-
-    const scope = item.scope
-    if (scope && (item.intake_status === 'scoped' || item.intake_scope_id)) {
-      const scopeLabel =
-        SCOPE_STATUS_LABELS[scope.scope_status] || scope.scope_status || null
-      if (scopeLabel) return `scopé · ${scopeLabel}`
-    }
-
-    return STATUS_LABELS[item.intake_status] || item.intake_status
   }
 
   // Agent's closing note: what it did (e.g. changes made in Orbiit OS) or why it failed.
@@ -1698,394 +2496,257 @@ export function mountIntakeDrawer(config = {}) {
     )
   }
 
-  function renderClarifyPanel() {
-    const items = unclearIntakes()
-    return el('div', { className: `ai2h-intake-panel${state.tab === 'clarify' ? ' is-active' : ''}` }, [
-      el('p', {
-        className: 'ai2h-intake-step__lead',
-        text: 'Ces intakes ont besoin d’un complément pour être requalifiés.',
-      }),
-      state.clarifyError
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.clarifyError })
-        : null,
-      state.clarifyOk
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--ok', text: state.clarifyOk })
-        : null,
-      state.archiveError && state.tab === 'clarify'
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.archiveError })
-        : null,
-      state.archiveOk && state.tab === 'clarify'
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--ok', text: state.archiveOk })
-        : null,
-      state.loadingList
-        ? el('p', { className: 'ai2h-intake-empty', text: 'Chargement…' })
-        : items.length === 0
-          ? el('p', { className: 'ai2h-intake-empty', text: 'Rien à clarifier pour le moment' })
-          : el(
-              'div',
-              { className: 'ai2h-intake-list' },
-              items.map((item) => {
-                const expanded = state.expandedClarifyId === item.intake_id
-                const busy = state.clarifyingId === item.intake_id
-                const archiveBtn = renderArchiveButton(item)
-                return el('article', { className: `ai2h-intake-item${expanded ? ' is-expanded' : ''}` }, [
-                  el('h3', { className: 'ai2h-intake-item__title', text: item.intake_title }),
-                  el('div', { className: 'ai2h-intake-item__meta' }, [
-                    el('span', {
-                      className: `ai2h-intake-status${item.intake_status === 'failed' ? ' ai2h-intake-status--failed' : ''}`,
-                      text: statusDisplay(item),
-                    }),
-                    el('span', {
-                      text:
-                        CATEGORY_LABELS[item.intake_category] ||
-                        item.intake_category ||
-                        'sans catégorie',
-                    }),
-                    el('span', { text: formatDate(item.intake_created_at) }),
-                  ]),
-                  item.intake_body
-                    ? el('p', { className: 'ai2h-intake-item__body', text: item.intake_body })
-                    : null,
-                  expanded
-                    ? el('div', { className: 'ai2h-intake-clarify' }, [
-                        allowedCategories().length < 2 ? null : el('div', { className: 'ai2h-intake-field' }, [
-                          el('label', {
-                            text: 'Catégorie (si vous la connaissez)',
-                            for: `ai2h-clarify-cat-${item.intake_id}`,
-                          }),
-                          el(
-                            'select',
-                            {
-                              id: `ai2h-clarify-cat-${item.intake_id}`,
-                              value: state.clarifyCategories[item.intake_id] || '',
-                              onChange: (event) => {
-                                state.clarifyCategories[item.intake_id] = event.currentTarget.value
-                                saveMemory()
-                              },
-                            },
-                            [
-                              el('option', { value: '', text: 'Ne pas modifier' }),
-                              ...allowedCategories().map((category) =>
-                                el('option', { value: category, text: CATEGORY_OPTION_LABELS[category] })
-                              ),
-                            ]
-                          ),
-                        ]),
-                        el('div', { className: 'ai2h-intake-field' }, [
-                          el('label', {
-                            text: 'Complément',
-                            for: `ai2h-clarify-body-${item.intake_id}`,
-                          }),
-                          el('textarea', {
-                            id: `ai2h-clarify-body-${item.intake_id}`,
-                            placeholder: 'Ajoutez le contexte manquant…',
-                            value: state.clarifyDrafts[item.intake_id] || '',
-                            onInput: (event) => {
-                              state.clarifyDrafts[item.intake_id] = event.currentTarget.value
-                              saveMemory()
-                            },
-                          }),
-                        ]),
-                        el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--row' }, [
-                          archiveBtn,
-                          el('button', {
-                            type: 'button',
-                            className: 'ai2h-intake-btn ai2h-intake-btn--primary ai2h-intake-btn--grow',
-                            text: busy ? 'Envoi…' : 'Envoyer le complément',
-                            disabled: busy ? 'true' : undefined,
-                            onClick: () => submitClarify(item),
-                          }),
-                        ]),
-                      ])
-                    : el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--row' }, [
-                        archiveBtn,
-                        el('button', {
-                          type: 'button',
-                          className: 'ai2h-intake-btn ai2h-intake-btn--secondary ai2h-intake-btn--grow',
-                          text: 'Compléter',
-                          onClick: () => {
-                            state.expandedClarifyId = item.intake_id
-                            state.clarifyError = ''
-                            state.clarifyOk = ''
-                            state.archiveError = ''
-                            state.archiveOk = ''
-                            saveMemory()
-                            render()
-                          },
-                        }),
-                      ]),
-                ])
-              })
-            ),
-    ])
+  const TRACK_STEPS = ['Reçue', 'Comprise', 'En dév.', 'À valider', 'Validée']
+
+  function clearTrackMessages() {
+    state.trackOk = ''
+    state.clarifyError = ''
+    state.clarifyOk = ''
+    state.verifyError = ''
+    state.verifyOk = ''
+    state.archiveError = ''
+    state.archiveOk = ''
   }
 
-  function renderVerifyPanel() {
-    const items = toVerifyIntakes()
-    return el('div', { className: `ai2h-intake-panel${state.tab === 'verify' ? ' is-active' : ''}` }, [
-      el('p', {
-        className: 'ai2h-intake-step__lead',
-        text: 'Intakes complétés en attente de votre validation.',
-      }),
-      state.verifyError
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.verifyError })
-        : null,
-      state.verifyOk
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--ok', text: state.verifyOk })
-        : null,
-      state.archiveError && state.tab === 'verify'
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.archiveError })
-        : null,
-      state.archiveOk && state.tab === 'verify'
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--ok', text: state.archiveOk })
-        : null,
-      state.loadingList
-        ? el('p', { className: 'ai2h-intake-empty', text: 'Chargement…' })
-        : items.length === 0
-          ? el('p', { className: 'ai2h-intake-empty', text: 'Rien à vérifier pour le moment' })
-          : el(
-              'div',
-              { className: 'ai2h-intake-list' },
-              items.map((item) => {
-                const expanded = state.expandedListId === item.intake_id
-                const busy = state.verifyingId === item.intake_id
-                const files = Array.isArray(item.files) ? item.files : []
-                const archiveBtn = renderArchiveButton(item)
-                const verifyBtn = el('button', {
-                  type: 'button',
-                  className: 'ai2h-intake-btn ai2h-intake-btn--primary ai2h-intake-btn--grow',
-                  text: busy ? 'Vérification…' : 'Vérifié',
-                  disabled: busy || state.verifyingId ? 'true' : undefined,
-                  onClick: (event) => {
-                    event.preventDefault()
-                    submitVerify(item)
-                  },
-                })
-                return el('article', { className: `ai2h-intake-item${expanded ? ' is-expanded' : ''}` }, [
-                  el('h3', { className: 'ai2h-intake-item__title', text: item.intake_title }),
-                  el('div', { className: 'ai2h-intake-item__meta' }, [
-                    el('span', {
-                      className: `ai2h-intake-status${item.intake_status === 'failed' ? ' ai2h-intake-status--failed' : ''}`,
-                      text: statusDisplay(item),
-                    }),
-                    el('span', {
-                      text:
-                        CATEGORY_LABELS[item.intake_category] ||
-                        item.intake_category ||
-                        'sans catégorie',
-                    }),
-                    el('span', { text: formatDate(item.intake_created_at) }),
-                  ]),
-                  item.intake_body
-                    ? el('p', { className: 'ai2h-intake-item__body', text: item.intake_body })
-                    : null,
-                  renderAgentNote(item),
-                  expanded && files.length > 0
-                    ? el(
-                        'div',
-                        { className: 'ai2h-intake-previews' },
-                        files.map((file) =>
-                          el(
-                            'a',
-                            {
-                              className: 'ai2h-intake-preview',
-                              href: file.intake_file_url,
-                              target: '_blank',
-                              rel: 'noreferrer',
-                              title: file.intake_file_original_filename || 'Capture',
-                            },
-                            [
-                              el('img', {
-                                src: file.intake_file_url,
-                                alt: file.intake_file_original_filename || 'Capture d’écran',
-                              }),
-                            ]
-                          )
-                        )
-                      )
-                    : null,
-                  el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--row' }, [
-                    archiveBtn,
-                    expanded
-                      ? el('button', {
-                          type: 'button',
-                          className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
-                          text: 'Réduire',
-                          onClick: () => {
-                            state.expandedListId = null
-                            saveMemory()
-                            render()
-                          },
-                        })
-                      : files.length > 0
-                        ? el('button', {
-                            type: 'button',
-                            className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
-                            text: 'Voir captures',
-                            onClick: () => {
-                              state.expandedListId = item.intake_id
-                              state.verifyError = ''
-                              state.verifyOk = ''
-                              state.archiveError = ''
-                              state.archiveOk = ''
-                              saveMemory()
-                              render()
-                            },
-                          })
-                        : null,
-                    verifyBtn,
-                  ]),
-                ])
-              })
-            ),
-    ])
+  function needsAction(item) {
+    return (
+      item.intake_status === 'unclear' ||
+      (item.intake_status === 'completed' && !item.intake_verified_at)
+    )
   }
 
-  function renderListPanel() {
-    const items = filteredIntakes()
-    const total = state.listTotal
-    const counts = state.statusCounts || {}
-    return el('div', { className: `ai2h-intake-panel${state.tab === 'list' ? ' is-active' : ''}` }, [
-      el('div', { className: 'ai2h-intake-field' }, [
-        el('label', { text: 'Recherche', for: 'ai2h-intake-search' }),
-        el('input', {
-          id: 'ai2h-intake-search',
-          type: 'search',
-          value: state.search,
-          placeholder: 'Filtrer par titre ou détails',
-          onInput: (event) => {
-            state.search = event.currentTarget.value
-            saveMemory()
-            render()
+  function isDone(item) {
+    return (
+      item.intake_status === 'archived' ||
+      (item.intake_status === 'completed' && Boolean(item.intake_verified_at))
+    )
+  }
+
+  function actionCount() {
+    return state.intakes.filter(needsAction).length
+  }
+
+  function trackItems(filter) {
+    if (filter === 'action') return state.intakes.filter(needsAction)
+    if (filter === 'done') return state.intakes.filter(isDone)
+    return state.intakes.filter((item) => !needsAction(item) && !isDone(item))
+  }
+
+  /** Index in TRACK_STEPS of where an intake stands. */
+  function trackStep(item) {
+    if (item.intake_status === 'completed') return item.intake_verified_at ? 4 : 3
+    if (item.intake_status === 'received' || item.intake_status === 'unclear') return 0
+    return pipelineStepLabel(item) ? 2 : 1
+  }
+
+  function samePagePath(url) {
+    try {
+      const target = new URL(url, location.href)
+      return target.origin === location.origin ? target.href : ''
+    } catch {
+      return ''
+    }
+  }
+
+  function itemTitle(item) {
+    const title = String(item.intake_title || '').trim()
+    if (title) return title
+    const body = String(item.intake_body || '').trim().split('\n')[0]
+    return truncate(body || 'Demande sans titre', 80)
+  }
+
+  function renderStepper(item) {
+    const current = trackStep(item)
+    return el(
+      'ol',
+      { className: 'ai2h-intake-stepper', 'aria-label': `Étape : ${TRACK_STEPS[current]}` },
+      TRACK_STEPS.map((label, index) =>
+        el(
+          'li',
+          {
+            className: `ai2h-intake-stepper__step${index < current ? ' is-done' : ''}${index === current ? ' is-current' : ''}`,
+            'aria-current': index === current ? 'step' : undefined,
           },
+          [el('span', { className: 'ai2h-intake-stepper__dot' }), el('span', { text: label })]
+        )
+      )
+    )
+  }
+
+  function renderBadge(text, tone) {
+    return el('span', { className: `ai2h-intake-badge ai2h-intake-badge--${tone}`, text })
+  }
+
+  function renderClarifyCard(item) {
+    const busy = state.clarifyingId === item.intake_id
+    const note = typeof item.intake_agent_note === 'string' ? item.intake_agent_note.trim() : ''
+    return el('article', { className: 'ai2h-intake-card ai2h-intake-card--warn' }, [
+      el('div', { className: 'ai2h-intake-card__meta' }, [
+        renderBadge('Précisions demandées', 'warn'),
+        el('span', { text: formatDate(item.intake_updated_at || item.intake_created_at) }),
+      ]),
+      el('h3', { className: 'ai2h-intake-card__title', text: itemTitle(item) }),
+      el('p', {
+        className: 'ai2h-intake-card__question',
+        text: note || 'L’équipe a besoin de plus de détails pour traiter cette demande.',
+      }),
+      el('textarea', {
+        className: 'ai2h-intake-textarea--short',
+        'aria-label': `Votre réponse à « ${itemTitle(item)} »`,
+        placeholder: 'Votre réponse…',
+        value: state.clarifyDrafts[item.intake_id] || '',
+        onInput: (event) => {
+          state.clarifyDrafts[item.intake_id] = event.currentTarget.value
+          saveMemory()
+        },
+      }),
+      el('div', { className: 'ai2h-intake-card__actions' }, [
+        renderArchiveButton(item),
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-btn ai2h-intake-btn--primary',
+          text: busy ? 'Envoi…' : 'Répondre',
+          disabled: busy ? 'true' : undefined,
+          onClick: () => submitClarify(item),
         }),
       ]),
+    ])
+  }
+
+  function renderVerifyCard(item) {
+    const busy = state.verifyingId === item.intake_id
+    const note = typeof item.intake_agent_note === 'string' ? item.intake_agent_note.trim() : ''
+    const pageUrl = samePagePath(item.client_context?.page_url || '')
+    return el('article', { className: 'ai2h-intake-card' }, [
+      el('div', { className: 'ai2h-intake-card__meta' }, [
+        renderBadge('À valider', 'accent'),
+        el('span', { text: formatDate(item.intake_updated_at || item.intake_created_at) }),
+      ]),
+      el('h3', { className: 'ai2h-intake-card__title', text: itemTitle(item) }),
+      note
+        ? el('div', { className: 'ai2h-intake-card__note' }, [
+            el('strong', { text: 'Ce qui a été fait' }),
+            el('p', { text: note }),
+          ])
+        : null,
+      el('div', { className: 'ai2h-intake-card__actions' }, [
+        pageUrl
+          ? el('a', { className: 'ai2h-intake-card__link', href: pageUrl }, [
+              el('span', { text: 'Voir sur la page' }),
+              svgIcon(ICONS.external),
+            ])
+          : el('span', { className: 'ai2h-intake-card__spacer' }),
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
+          text: 'Ça ne va pas',
+          onClick: () => {
+            state.tab = 'create'
+            state.createKind = ''
+            state.bodyDraft = `À propos de « ${itemTitle(item)} » : `
+            saveMemory()
+            render()
+            requestAnimationFrame(() => {
+              const field = document.getElementById('ai2h-intake-body')
+              if (field) {
+                field.focus()
+                field.setSelectionRange(field.value.length, field.value.length)
+              }
+            })
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-btn ai2h-intake-btn--primary',
+          text: busy ? 'Validation…' : 'Valider',
+          disabled: busy || state.verifyingId ? 'true' : undefined,
+          onClick: () => submitVerify(item),
+        }),
+      ]),
+    ])
+  }
+
+  function renderProgressCard(item) {
+    const failed = item.intake_status === 'failed'
+    return el('article', { className: 'ai2h-intake-card' }, [
+      el('div', { className: 'ai2h-intake-card__meta' }, [
+        failed ? renderBadge('Échec', 'danger') : null,
+        el('span', { text: formatDate(item.intake_created_at) }),
+      ]),
+      el('h3', { className: 'ai2h-intake-card__title', text: itemTitle(item) }),
+      failed ? renderAgentNote(item) : renderStepper(item),
+      canArchive(item)
+        ? el('div', { className: 'ai2h-intake-card__actions' }, [renderArchiveButton(item)])
+        : null,
+    ])
+  }
+
+  function renderDoneCard(item) {
+    const archived = item.intake_status === 'archived'
+    return el('article', { className: 'ai2h-intake-card ai2h-intake-card--quiet' }, [
+      el('div', { className: 'ai2h-intake-card__meta' }, [
+        renderBadge(archived ? 'Archivée' : 'Validée', archived ? 'muted' : 'ok'),
+        el('span', { text: formatDate(item.intake_verified_at || item.intake_updated_at) }),
+      ]),
+      el('h3', { className: 'ai2h-intake-card__title', text: itemTitle(item) }),
+    ])
+  }
+
+  function renderTrackPanel() {
+    const filters = [
+      ['action', 'À vous de jouer'],
+      ['progress', 'En cours'],
+      ['done', 'Terminées'],
+    ]
+    const items = trackItems(state.trackFilter)
+    const message = (text, ok) =>
+      text
+        ? el('p', { className: `ai2h-intake-message ai2h-intake-message--${ok ? 'ok' : 'error'}`, text })
+        : null
+    const empty = {
+      action: 'Rien n’attend votre réponse.',
+      progress: 'Aucune demande en cours.',
+      done: 'Aucune demande terminée.',
+    }
+    return el('div', { className: `ai2h-intake-panel${state.tab === 'track' ? ' is-active' : ''}` }, [
       el(
         'div',
         { className: 'ai2h-intake-filters' },
-        [
+        filters.map(([key, label]) =>
           el('button', {
             type: 'button',
-            className: `ai2h-intake-chip${!state.statusFilter ? ' is-active' : ''}`,
-            text: `Tous (${total})`,
+            className: `ai2h-intake-chip${state.trackFilter === key ? ' is-active' : ''}`,
+            'aria-pressed': state.trackFilter === key ? 'true' : 'false',
+            text: `${label} · ${trackItems(key).length}`,
             onClick: () => {
-              state.statusFilter = ''
+              state.trackFilter = key
+              clearTrackMessages()
               saveMemory()
               render()
             },
-          }),
-          ...STATUSES.map((status) =>
-            el('button', {
-              type: 'button',
-              className: `ai2h-intake-chip${state.statusFilter === status ? ' is-active' : ''}`,
-              text: `${STATUS_LABELS[status] || status} (${counts[status] || 0})`,
-              onClick: () => {
-                state.statusFilter = status
-                saveMemory()
-                render()
-              },
-            })
-          ),
-        ]
+          })
+        )
       ),
-      state.listError
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.listError })
-        : null,
-      state.archiveError
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.archiveError })
-        : null,
-      state.archiveOk
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--ok', text: state.archiveOk })
-        : null,
-      state.loadingList
+      message(state.trackOk, true),
+      message(state.listError, false),
+      message(state.clarifyError, false),
+      message(state.clarifyOk, true),
+      message(state.verifyError, false),
+      message(state.verifyOk, true),
+      message(state.archiveError, false),
+      message(state.archiveOk, true),
+      state.loadingList && state.intakes.length === 0
         ? el('p', { className: 'ai2h-intake-empty', text: 'Chargement…' })
         : items.length === 0
-          ? el('p', { className: 'ai2h-intake-empty', text: 'Aucun intake trouvé' })
+          ? el('p', { className: 'ai2h-intake-empty', text: empty[state.trackFilter] })
           : el(
               'div',
               { className: 'ai2h-intake-list' },
               items.map((item) => {
-                const expanded = state.expandedListId === item.intake_id
-                const files = Array.isArray(item.files) ? item.files : []
-                const archiveBtn = renderArchiveButton(item)
-                return el('article', { className: `ai2h-intake-item${expanded ? ' is-expanded' : ''}` }, [
-                  el('h3', { className: 'ai2h-intake-item__title', text: item.intake_title }),
-                  el('div', { className: 'ai2h-intake-item__meta' }, [
-                    el('span', {
-                      className: `ai2h-intake-status${item.intake_status === 'failed' ? ' ai2h-intake-status--failed' : ''}`,
-                      text: statusDisplay(item),
-                    }),
-                    el('span', {
-                      text:
-                        CATEGORY_LABELS[item.intake_category] ||
-                        item.intake_category ||
-                        'sans catégorie',
-                    }),
-                    el('span', { text: formatDate(item.intake_created_at) }),
-                  ]),
-                  expanded
-                    ? item.intake_body
-                      ? el('p', { className: 'ai2h-intake-item__body', text: item.intake_body })
-                      : el('p', {
-                          className: 'ai2h-intake-item__body ai2h-intake-item__body--empty',
-                          text: 'Aucun détail',
-                        })
-                    : null,
-                  expanded || item.intake_status === 'failed' ? renderAgentNote(item) : null,
-                  expanded && files.length > 0
-                    ? el(
-                        'div',
-                        { className: 'ai2h-intake-previews' },
-                        files.map((file) =>
-                          el(
-                            'a',
-                            {
-                              className: 'ai2h-intake-preview',
-                              href: file.intake_file_url,
-                              target: '_blank',
-                              rel: 'noreferrer',
-                              title: file.intake_file_original_filename || 'Capture',
-                            },
-                            [
-                              el('img', {
-                                src: file.intake_file_url,
-                                alt: file.intake_file_original_filename || 'Capture d’écran',
-                              }),
-                            ]
-                          )
-                        )
-                      )
-                    : null,
-                  expanded
-                    ? el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--row' }, [
-                        archiveBtn,
-                        el('button', {
-                          type: 'button',
-                          className: 'ai2h-intake-btn ai2h-intake-btn--secondary ai2h-intake-btn--grow',
-                          text: 'Réduire',
-                          onClick: () => {
-                            state.expandedListId = null
-                            saveMemory()
-                            render()
-                          },
-                        }),
-                      ])
-                    : el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--row' }, [
-                        archiveBtn,
-                        el('button', {
-                          type: 'button',
-                          className: 'ai2h-intake-btn ai2h-intake-btn--secondary ai2h-intake-btn--grow',
-                          text: 'Voir détails',
-                          onClick: () => {
-                            state.expandedListId = item.intake_id
-                            state.archiveError = ''
-                            state.archiveOk = ''
-                            saveMemory()
-                            render()
-                          },
-                        }),
-                      ]),
-                ])
+                if (item.intake_status === 'unclear') return renderClarifyCard(item)
+                if (state.trackFilter === 'action') return renderVerifyCard(item)
+                if (state.trackFilter === 'done') return renderDoneCard(item)
+                return renderProgressCard(item)
               })
             ),
     ])
@@ -2093,6 +2754,17 @@ export function mountIntakeDrawer(config = {}) {
 
   function renderLoginPanel() {
     const auth = state.auth
+    if (auth.linking) {
+      return el('div', { className: 'ai2h-intake-panel is-active' }, [
+        el('div', { className: 'ai2h-intake-step' }, [
+          el('h3', { className: 'ai2h-intake-step__title', text: 'Connexion…' }),
+          el('p', {
+            className: 'ai2h-intake-step__lead',
+            text: 'Vérification de votre lien de connexion.',
+          }),
+        ]),
+      ])
+    }
     const isCode = auth.step === 'code'
 
     const input = isCode
@@ -2136,6 +2808,15 @@ export function mountIntakeDrawer(config = {}) {
             ? `Code envoyé à ${auth.email.trim()}. Il expire dans 10 minutes.`
             : 'Recevez un code de connexion par email. La session dure 2 heures.',
         }),
+        state.targets.length > 0
+          ? el('p', {
+              className: 'ai2h-intake-pending',
+              text:
+                state.targets.length === 1
+                  ? '1 changement en attente : il sera prêt à envoyer après la connexion.'
+                  : `${state.targets.length} changements en attente : ils seront prêts à envoyer après la connexion.`,
+            })
+          : null,
         el(
           'form',
           {
@@ -2202,56 +2883,127 @@ export function mountIntakeDrawer(config = {}) {
   }
 
   function renderTabs() {
-    return el('div', { className: 'ai2h-intake-tabs' }, [
-      el('button', {
-        type: 'button',
-        className: `ai2h-intake-tab${state.tab === 'create' ? ' is-active' : ''}`,
-        text: 'Créer',
-        onClick: () => {
-          state.tab = 'create'
-          if (!state.kind) state.createStep = 1
-          saveMemory()
-          render()
+    const pending = actionCount()
+    const tab = (key, label, badge) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': state.tab === key ? 'true' : 'false',
+          className: `ai2h-intake-tab${state.tab === key ? ' is-active' : ''}`,
+          onClick: () => {
+            state.tab = key
+            clearTrackMessages()
+            saveMemory()
+            if (key === 'track') loadIntakes()
+            else render()
+          },
         },
-      }),
-      el('button', {
-        type: 'button',
-        className: `ai2h-intake-tab${state.tab === 'clarify' ? ' is-active' : ''}`,
-        text: `À clarifier (${unclearCount()})`,
-        onClick: () => {
-          state.tab = 'clarify'
-          state.clarifyError = ''
-          saveMemory()
-          loadIntakes()
-        },
-      }),
-      el('button', {
-        type: 'button',
-        className: `ai2h-intake-tab${state.tab === 'verify' ? ' is-active' : ''}`,
-        text: `À vérifier (${toVerifyCount()})`,
-        onClick: () => {
-          state.tab = 'verify'
-          state.verifyError = ''
-          state.verifyOk = ''
-          saveMemory()
-          loadIntakes()
-        },
-      }),
-      el('button', {
-        type: 'button',
-        className: `ai2h-intake-tab${state.tab === 'list' ? ' is-active' : ''}`,
-        text: `Liste (${state.listTotal})`,
-        onClick: () => {
-          state.tab = 'list'
-          saveMemory()
-          loadIntakes()
-        },
-      }),
+        [el('span', { text: label }), badge ? el('span', { className: 'ai2h-intake-count', text: String(badge) }) : null]
+      )
+    return el('div', { className: 'ai2h-intake-tabs', role: 'tablist' }, [
+      tab('create', state.targets.length > 0 ? `Nouvelle demande · ${state.targets.length}` : 'Nouvelle demande'),
+      tab('track', 'Suivi', pending),
     ])
   }
 
+  function openFromMenu(action) {
+    state.menuOpen = false
+    if (action === 'target') {
+      startTargeting()
+      return
+    }
+    if (action === 'track') {
+      state.trackFilter = actionCount() > 0 ? 'action' : 'progress'
+      pickTrackFilter = true
+      clearTrackMessages()
+      openDrawer('track')
+      return
+    }
+    state.createKind = action
+    openDrawer('create')
+  }
+
+  function renderMenu() {
+    const pending = actionCount()
+    const item = (action, icon, title, hint, extra) =>
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'menuitem',
+          className: `ai2h-intake-menu__item${action === 'target' ? ' is-primary' : ''}`,
+          onClick: () => openFromMenu(action),
+        },
+        [
+          el('span', { className: 'ai2h-intake-menu__icon' }, [icon]),
+          el('span', { className: 'ai2h-intake-menu__text' }, [
+            el('strong', { text: title }),
+            hint ? el('span', { text: hint }) : null,
+          ]),
+          extra,
+        ]
+      )
+    return el('div', { className: 'ai2h-intake-menu', role: 'menu', 'aria-label': 'Que voulez-vous faire ?' }, [
+      el('p', { className: 'ai2h-intake-menu__title', text: 'Que voulez-vous faire ?' }),
+      item(
+        'target',
+        targetIcon(),
+        'Modifier un élément de la page',
+        'Pointez-le, dites ce qu’il faut changer',
+        el('kbd', { className: 'ai2h-intake-menu__kbd', text: 'C' })
+      ),
+      item('bug', svgIcon(ICONS.bug), 'Signaler un problème', 'Quelque chose ne marche pas'),
+      item('idea', svgIcon(ICONS.bulb), 'Proposer une idée', 'Une fonctionnalité qui manque'),
+      el('div', { className: 'ai2h-intake-menu__sep' }),
+      el(
+        'button',
+        {
+          type: 'button',
+          role: 'menuitem',
+          className: 'ai2h-intake-menu__row',
+          onClick: () => openFromMenu('track'),
+        },
+        [
+          svgIcon(ICONS.list),
+          el('span', { text: 'Suivre mes demandes' }),
+          pending > 0 ? el('span', { className: 'ai2h-intake-menu__pending', text: `${pending} en attente` }) : null,
+        ]
+      ),
+    ])
+  }
+
+  function renderLauncher() {
+    const pending = needsLogin() ? 0 : actionCount()
+    return el(
+      'button',
+      {
+        type: 'button',
+        className: 'ai2h-intake-launcher',
+        'aria-haspopup': 'menu',
+        'aria-expanded': state.menuOpen ? 'true' : 'false',
+        onClick: () => {
+          state.menuOpen = !state.menuOpen
+          render()
+        },
+      },
+      [
+        targetIcon(),
+        el('span', { text: 'Modifier' }),
+        pending > 0
+          ? el('span', {
+              className: 'ai2h-intake-launcher__badge',
+              'aria-label': `${pending} demande(s) attendent votre réponse`,
+              text: String(pending),
+            })
+          : null,
+      ]
+    )
+  }
+
   function render(options = {}) {
-    if (state.capturing) {
+    if (state.capturing || state.targeting) {
       const existing = document.getElementById('ai2h-intake-root')
       if (existing) existing.replaceChildren()
       return
@@ -2292,6 +3044,7 @@ export function mountIntakeDrawer(config = {}) {
       },
       [
         el('div', { className: 'ai2h-intake-drawer__header' }, [
+          el('span', { className: 'ai2h-intake-drawer__mark' }, [targetIcon()]),
           el('h2', { className: 'ai2h-intake-drawer__title', text: 'Intake' }),
           otpEnabled && !loginRequired
             ? el('button', {
@@ -2301,47 +3054,30 @@ export function mountIntakeDrawer(config = {}) {
                 onClick: logout,
               })
             : null,
-          el('button', {
-            type: 'button',
-            className: 'ai2h-intake-close',
-            text: '×',
-            'aria-label': 'Fermer',
-            onClick: closeDrawer,
-          }),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'ai2h-intake-close',
+              'aria-label': 'Fermer',
+              onClick: closeDrawer,
+            },
+            [svgIcon(ICONS.close)]
+          ),
         ]),
         ...(loginRequired
           ? [renderLoginPanel()]
-          : [
-              renderTabs(),
-              renderCreatePanel(),
-              renderClarifyPanel(),
-              renderVerifyPanel(),
-              renderListPanel(),
-            ]),
+          : [renderTabs(), renderCreatePanel(), renderTrackPanel()]),
       ]
     )
 
     root.append(
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'ai2h-intake-toggle',
-          'aria-expanded': state.open ? 'true' : 'false',
-          'aria-controls': 'ai2h-intake-drawer',
-          onClick: () => (state.open ? closeDrawer() : openDrawer()),
-        },
-        [
-          el('span', {
-            className: 'ai2h-intake-toggle__icon',
-            text: '+',
-            'aria-hidden': 'true',
-          }),
-          el('span', { className: 'ai2h-intake-toggle__label', text: 'INTAKE' }),
-        ]
-      ),
-      backdrop,
-      drawer
+      ...[
+        state.menuOpen && !state.open ? renderMenu() : null,
+        state.open ? null : renderLauncher(),
+        backdrop,
+        drawer,
+      ].filter(Boolean)
     )
 
     if (animateOpen && state.open) {
@@ -2377,24 +3113,68 @@ export function mountIntakeDrawer(config = {}) {
     return true
   }
 
+  const TARGET_SHORTCUT = 'c'
+  const targetShortcutEnabled = !revealSequence.includes(TARGET_SHORTCUT)
+
   document.addEventListener('keydown', (event) => {
+    if (state.targeting || state.capturing) return
+    if (event.key === 'Escape' && state.menuOpen) {
+      state.menuOpen = false
+      render()
+      return
+    }
     if (event.key === 'Escape' && state.open) {
       closeDrawer()
       return
     }
-    if (revealRequired && !state.capturing && matchesRevealSequence(event)) {
+    if (revealRequired && matchesRevealSequence(event)) {
       toggleFromShortcut()
+      return
+    }
+    if (
+      targetShortcutEnabled &&
+      state.revealed &&
+      !state.open &&
+      event.key.toLowerCase() === TARGET_SHORTCUT &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !isTypingTarget(event.target)
+    ) {
+      event.preventDefault()
+      startTargeting()
     }
   })
 
-  // View transitions replace <body>, which drops the drawer root.
-  document.addEventListener('astro:after-swap', () => render())
+  // Close the quick menu on a click anywhere else.
+  document.addEventListener('click', (event) => {
+    if (!state.menuOpen) return
+    const target = event.target
+    if (target instanceof Element && target.closest('.ai2h-intake-menu, .ai2h-intake-launcher')) return
+    state.menuOpen = false
+    render()
+  })
+
+  // View transitions replace <body>, which drops the drawer root and the targeting layer.
+  document.addEventListener('astro:after-swap', () => {
+    if (targeting) stopTargeting()
+    else render()
+  })
 
   loadMemory()
+
+  // A sign-in link opened while this page is already loaded only changes the hash.
+  window.addEventListener('hashchange', () => {
+    const token = takeLinkToken()
+    if (token) exchangeLinkToken(token)
+  })
 
   async function boot() {
     await loadFilesMemory()
     render()
+    if (initialLinkToken) exchangeLinkToken(initialLinkToken)
+    // Fill the launcher badge with requests waiting on the user.
+    else if (state.revealed && !needsLogin()) loadIntakes()
   }
 
   if (document.readyState === 'loading') {
