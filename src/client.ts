@@ -76,8 +76,11 @@ export class IntakeClient {
 
       for (const file of input.files ?? []) {
         const type = file.contentType || 'application/octet-stream'
+        // Wrap the bytes as they are: copying hundreds of MB byte by byte is slow.
         const blob =
-          file.data instanceof Blob ? file.data : new Blob([Uint8Array.from(file.data)], { type })
+          file.data instanceof Blob
+            ? file.data
+            : new Blob([file.data as Uint8Array<ArrayBuffer>], { type })
         form.append('files', blob, file.filename)
       }
 
@@ -170,6 +173,25 @@ export class IntakeClient {
       headers,
       body: options.json !== undefined ? JSON.stringify(options.json) : undefined,
     })
+  }
+
+  /**
+   * Creates an intake from a multipart body as received (fields and `files`), streamed
+   * to the API without parsing it: large videos never sit in memory.
+   */
+  async createIntakeFromMultipart(
+    body: ReadableStream<Uint8Array>,
+    contentType: string,
+    auth: IntakeRequestAuth = {}
+  ): Promise<IntakeRead> {
+    const path = `/v1/projects/${this.#config.projectId}/intakes`
+    const init: RequestInit & { duplex: 'half' } = {
+      method: 'POST',
+      body,
+      headers: { 'Content-Type': contentType },
+      duplex: 'half',
+    }
+    return this.#request<IntakeRead>(path, init, auth)
   }
 
   async #request<T>(path: string, init: RequestInit, auth: IntakeRequestAuth): Promise<T> {

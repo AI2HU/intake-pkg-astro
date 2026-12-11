@@ -183,6 +183,17 @@ export class IntakeController {
     const auth = this.#auth(request)
     if (auth instanceof Response) return auth
 
+    // Files (videos up to 250 MB): pass the body through as a stream, the API checks
+    // the fields itself. Parsing it here would hold every file in memory.
+    const contentType = request.headers.get('content-type') || ''
+    if (contentType.toLowerCase().includes('multipart/form-data') && request.body) {
+      const stream = request.body
+      return this.#forward(async () => {
+        const intake = await this.#client.createIntakeFromMultipart(stream, contentType, auth)
+        return json(201, intake)
+      })
+    }
+
     const input = await readInput(request)
     const titleRaw = input.get('title')
     const title = typeof titleRaw === 'string' ? titleRaw.trim() : ''

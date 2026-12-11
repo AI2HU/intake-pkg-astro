@@ -103,6 +103,7 @@ export function mountIntakeDrawer(config = {}) {
   const directMode = config.mode === 'direct'
   const apiBase = String(config.apiBase || '/__intake').replace(/\/$/, '')
   const MEMORY_KEY = `ai2h-intake:memory:${apiBase}`
+  const WIDTH_KEY = `ai2h-intake:drawer-width:${apiBase}`
   const otpEnabled = config.otp !== false
   const SESSION_KEY = `ai2h-intake:session:${apiBase}`
   const REVEAL_KEY = `ai2h-intake:revealed:${apiBase}`
@@ -164,6 +165,8 @@ export function mountIntakeDrawer(config = {}) {
   }
 
   const state = {
+    /** Deletion waiting for the user's yes: 'all' or `target:<id>`. */
+    confirm: null,
     revealed: readRevealed(),
     session: otpEnabled ? readStoredSession() : null,
     auth: {
@@ -179,13 +182,11 @@ export function mountIntakeDrawer(config = {}) {
     menuOpen: false,
     /** Element targeting mode is running: the launcher and drawer are hidden meanwhile. */
     targeting: false,
-    /** Changes picked in targeting mode, waiting to be sent: { id, label, desc, crop, page, cropUrl, pageUrl }. */
+    /**
+     * Changes picked in targeting mode, waiting to be sent: { id, label, desc, crop, page,
+     * cropUrl, pageUrl, locator, files }. Saved in IndexedDB, so they survive page loads.
+     */
     targets: [],
-    targetContext: '',
-    groupTargets: false,
-    targetEditId: null,
-    sendingTargets: false,
-    targetError: '',
     /** Where the create form was opened from: '' (generic), 'bug' or 'idea'. */
     createKind: '',
     trackFilter: 'action',
@@ -335,6 +336,97 @@ export function mountIntakeDrawer(config = {}) {
         tx.onerror = () => reject(tx.error)
       })
       db.close()
+    } catch {
+      // IndexedDB unavailable
+    }
+  }
+
+  /*
+   * Targeted changes are kept with the draft: a site without a client-side router
+   * reloads the page on every link, and the list must survive it.
+   */
+  const TARGETS_KEY = `${MEMORY_KEY}:targets`
+  let targetsSaving = Promise.resolve()
+
+  function fileToRecord(entry) {
+    return {
+      id: entry.id,
+      name: entry.file.name,
+      type: entry.file.type,
+      lastModified: entry.file.lastModified,
+      blob: entry.file,
+    }
+  }
+
+  function recordToFile(rec) {
+    const file = new File([rec.blob], rec.name || 'fichier', {
+      type: rec.type || rec.blob.type || 'application/octet-stream',
+      lastModified: rec.lastModified || Date.now(),
+    })
+    return {
+      id: rec.id || `${file.name}-${file.size}-${Math.random()}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+    }
+  }
+
+  /** Saves the list as it is now. Saves run one after the other, so the last one wins. */
+  function saveTargetsMemory() {
+    const records = state.targets.map((target) => ({
+      id: target.id,
+      label: target.label,
+      desc: target.desc,
+      crop: target.crop || null,
+      page: target.page || null,
+      captureError: target.captureError || '',
+      pageUrl: target.pageUrl,
+      locator: target.locator || null,
+      files: (target.files || []).map(fileToRecord),
+    }))
+    targetsSaving = targetsSaving
+      .then(async () => {
+        const db = await openFilesDb()
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(FILES_STORE, 'readwrite')
+          tx.objectStore(FILES_STORE).put(records, TARGETS_KEY)
+          tx.oncomplete = () => resolve()
+          tx.onerror = () => reject(tx.error)
+        })
+        db.close()
+      })
+      .catch(() => {
+        // IndexedDB unavailable: the list lives in this page only
+      })
+    return targetsSaving
+  }
+
+  async function loadTargetsMemory() {
+    try {
+      const db = await openFilesDb()
+      const records = await new Promise((resolve, reject) => {
+        const tx = db.transaction(FILES_STORE, 'readonly')
+        const request = tx.objectStore(FILES_STORE).get(TARGETS_KEY)
+        request.onsuccess = () => resolve(request.result || [])
+        request.onerror = () => reject(request.error)
+      })
+      db.close()
+      if (!Array.isArray(records) || records.length === 0 || state.targets.length > 0) return
+      state.targets = records
+        .filter((rec) => rec && rec.id && typeof rec.desc === 'string')
+        .map((rec) => ({
+          id: rec.id,
+          label: rec.label || 'Élément',
+          desc: rec.desc,
+          crop: rec.crop || null,
+          page: rec.page || null,
+          cropUrl: rec.crop ? URL.createObjectURL(rec.crop) : '',
+          captureError: rec.captureError || '',
+          pageUrl: rec.pageUrl || location.href,
+          locator: rec.locator || null,
+          files: (Array.isArray(rec.files) ? rec.files : [])
+            .filter((file) => file && file.blob)
+            .map(recordToFile),
+        }))
     } catch {
       // IndexedDB unavailable
     }
@@ -610,6 +702,107 @@ export function mountIntakeDrawer(config = {}) {
   }
 
 
+  /* -------------------------------------------------------------------------
+   * Drawer width: a fixed width the user can widen by dragging its left edge.
+   * ------------------------------------------------------------------------- */
+
+  const DRAWER_MIN_WIDTH = 360
+  const DRAWER_MAX_WIDTH = 960
+  const DRAWER_WIDTH_STEP = 32
+
+  function readDrawerWidth() {
+    try {
+      const value = Number(localStorage.getItem(WIDTH_KEY))
+      return Number.isFinite(value) && value > 0 ? value : null
+    } catch {
+      return null
+    }
+  }
+
+  /** User-chosen width in px, `null` for the default (28rem). */
+  let drawerWidth = readDrawerWidth()
+
+  function clampDrawerWidth(width) {
+    const max = Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, window.innerWidth - 48))
+    return Math.round(Math.min(max, Math.max(DRAWER_MIN_WIDTH, width)))
+  }
+
+  function applyDrawerWidth(drawer) {
+    if (!drawer) return
+    if (drawerWidth) {
+      drawer.style.setProperty('--ai2h-intake-drawer-width', `${clampDrawerWidth(drawerWidth)}px`)
+    } else {
+      drawer.style.removeProperty('--ai2h-intake-drawer-width')
+    }
+  }
+
+  function saveDrawerWidth() {
+    try {
+      if (drawerWidth) localStorage.setItem(WIDTH_KEY, String(drawerWidth))
+      else localStorage.removeItem(WIDTH_KEY)
+    } catch {
+      // quota / private mode
+    }
+  }
+
+  function setDrawerWidth(width, drawer) {
+    drawerWidth = width == null ? null : clampDrawerWidth(width)
+    applyDrawerWidth(drawer)
+    saveDrawerWidth()
+  }
+
+  let lastResizeDown = 0
+
+  function startDrawerResize(event) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const handle = event.currentTarget
+    const drawer = handle.closest('.ai2h-intake-drawer')
+    // Double-click (detected here: preventDefault above can swallow dblclick) resets the width.
+    const now = Date.now()
+    if (now - lastResizeDown < 350) {
+      lastResizeDown = 0
+      setDrawerWidth(null, drawer)
+      return
+    }
+    lastResizeDown = now
+    handle.setPointerCapture?.(event.pointerId)
+    document.documentElement.classList.add('ai2h-intake-resizing')
+    const onMove = (move) => {
+      drawerWidth = clampDrawerWidth(window.innerWidth - move.clientX)
+      applyDrawerWidth(drawer)
+    }
+    const onUp = () => {
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', onUp)
+      handle.removeEventListener('pointercancel', onUp)
+      document.documentElement.classList.remove('ai2h-intake-resizing')
+      saveDrawerWidth()
+    }
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', onUp)
+    handle.addEventListener('pointercancel', onUp)
+  }
+
+  function renderResizeHandle() {
+    return el('div', {
+      className: 'ai2h-intake-resize',
+      role: 'separator',
+      tabindex: '0',
+      'aria-orientation': 'vertical',
+      'aria-label': 'Largeur du panneau',
+      title: 'Glisser pour élargir · double-clic pour revenir à la largeur normale',
+      onPointerdown: startDrawerResize,
+      onKeydown: (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+        event.preventDefault()
+        const drawer = event.currentTarget.closest('.ai2h-intake-drawer')
+        const current = drawer.getBoundingClientRect().width
+        setDrawerWidth(current + (event.key === 'ArrowLeft' ? DRAWER_WIDTH_STEP : -DRAWER_WIDTH_STEP), drawer)
+      },
+    })
+  }
+
   function el(tag, attrs = {}, children = []) {
     const node = document.createElement(tag)
     for (const [key, value] of Object.entries(attrs)) {
@@ -735,6 +928,7 @@ export function mountIntakeDrawer(config = {}) {
       state.listTotal = typeof payload.total === 'number' ? payload.total : state.intakes.length
       state.statusCounts = countByStatus(state.intakes)
       state.listError = ''
+      pruneLocators()
       // Opened from "Suivre mes demandes": show what waits on the user, if anything.
       if (pickTrackFilter) state.trackFilter = actionCount() > 0 ? 'action' : 'progress'
     } catch (error) {
@@ -836,6 +1030,10 @@ export function mountIntakeDrawer(config = {}) {
   async function submitCreate(event) {
     event.preventDefault()
     if (state.submitting) return
+    if (state.targets.length > 0) {
+      await submitTargets()
+      return
+    }
 
     const body = String(state.bodyDraft || '').trim()
 
@@ -931,23 +1129,94 @@ export function mountIntakeDrawer(config = {}) {
     setTimeout(finish, 400)
   }
 
-  function addImageFiles(fileList) {
+  /** Same limit as the backend's INTAKE_UPLOAD_MAX_BYTES default. */
+  const UPLOAD_MAX_BYTES = 250 * 1024 * 1024
+
+  function isVideoFile(file) {
+    return String(file?.type || '').startsWith('video/')
+  }
+
+  /** Images and videos of a file list; anything else, or too large, is refused with a message. */
+  function acceptFiles(fileList) {
+    const accepted = []
+    const refused = []
     for (const file of Array.from(fileList || [])) {
-      if (!file.type.startsWith('image/')) continue
-      state.files.push({
+      if (!file.type.startsWith('image/') && !isVideoFile(file)) {
+        refused.push(`« ${file.name} » n’est ni une image ni une vidéo`)
+        continue
+      }
+      if (file.size > UPLOAD_MAX_BYTES) {
+        refused.push(`« ${file.name} » dépasse ${UPLOAD_MAX_BYTES / (1024 * 1024)} Mo`)
+        continue
+      }
+      accepted.push({
         id: `${file.name}-${file.size}-${file.lastModified}-${Math.random()}`,
         file,
         previewUrl: URL.createObjectURL(file),
       })
     }
+    state.createError = refused.length ? `${refused.join(' · ')}.` : ''
+    return accepted
+  }
+
+  /** Files of a request written without targeted changes. */
+  function addFiles(fileList) {
+    state.files.push(...acceptFiles(fileList))
     saveFilesMemory()
     render()
   }
 
-  function onFilesSelected(event) {
-    const input = event.currentTarget
-    addImageFiles(input.files)
-    input.value = ''
+  /** Files of one targeted change: they are sent with its request only. */
+  function addTargetFiles(target, fileList) {
+    target.files = [...(target.files || []), ...acceptFiles(fileList)]
+    saveTargetsMemory()
+    render()
+  }
+
+  function removeTargetFile(target, id) {
+    const entry = (target.files || []).find((item) => item.id === id)
+    if (entry?.previewUrl) URL.revokeObjectURL(entry.previewUrl)
+    target.files = (target.files || []).filter((item) => item.id !== id)
+    saveTargetsMemory()
+    render()
+  }
+
+  /** Opens the file picker; the chosen files go to `onFiles`. */
+  function pickFiles(onFiles) {
+    const input = el('input', {
+      type: 'file',
+      className: 'ai2h-intake-file-input',
+      accept: 'image/*,video/*',
+      multiple: 'true',
+    })
+    const done = () => input.remove()
+    input.addEventListener('change', () => {
+      onFiles(input.files)
+      done()
+    })
+    input.addEventListener('cancel', done)
+    document.body.append(input)
+    input.click()
+  }
+
+  /** Drop zone props: files dropped on the element go to `onFiles`. */
+  function dropProps(onFiles) {
+    return {
+      onDragover: (event) => {
+        if (!event.dataTransfer?.types?.includes('Files')) return
+        event.preventDefault()
+        event.currentTarget.classList.add('is-dragover')
+      },
+      onDragleave: (event) => {
+        event.currentTarget.classList.remove('is-dragover')
+      },
+      onDrop: (event) => {
+        if (!event.dataTransfer?.files?.length) return
+        event.preventDefault()
+        event.currentTarget.classList.remove('is-dragover')
+        onFiles(event.dataTransfer.files)
+      },
+    }
   }
 
   function removeFile(id) {
@@ -1181,15 +1450,6 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
-  function showCaptureBusy() {
-    const pill = el('div', {
-      className: 'ai2h-intake-capture-hint ai2h-intake-capture-busy',
-      text: 'Capture en cours…',
-    })
-    document.body.append(pill)
-    return () => pill.remove()
-  }
-
   function cropCanvas(source, sx, sy, sw, sh) {
     sw = Math.min(sw, source.width - sx)
     sh = Math.min(sh, source.height - sy)
@@ -1265,47 +1525,6 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
-  async function captureRegion() {
-    const root = document.getElementById('ai2h-intake-root')
-    state.open = false
-    state.capturing = true
-    state.createError = ''
-    render()
-    if (root) root.style.visibility = 'hidden'
-    // Fetch the rendering library while the user is still dragging.
-    loadScreenshotLib().catch(() => {})
-
-    let hideBusy = null
-    try {
-      const rect = await selectRegion()
-      if (!rect || rect.width < 8 || rect.height < 8) {
-        return
-      }
-
-      hideBusy = showCaptureBusy()
-      const crop = await captureRegionCanvas(rect)
-
-      const blob = await new Promise((resolve) => crop.toBlob(resolve, 'image/png'))
-      if (!blob) throw new Error('Impossible d’exporter la capture')
-      addImageFiles([
-        new File([blob], `capture-${Date.now()}.png`, { type: 'image/png' }),
-      ])
-    } catch (error) {
-      if (error && error.name === 'AbortError') return
-      const message = error instanceof Error ? error.message : 'Échec de la capture d’écran'
-      state.createError = message.includes('oklch')
-        ? 'La capture a échoué à cause du CSS de cette page. Essayez « Importer des fichiers ».'
-        : message
-    } finally {
-      if (hideBusy) hideBusy()
-      if (root) root.style.visibility = ''
-      state.capturing = false
-      state.open = true
-      state.tab = 'create'
-      render()
-    }
-  }
-
   // ---------------------------------------------------------------------------
   // Targeting mode: point at an element of the page, describe the change.
   // Only pictures leave the browser (a crop of the element and a view of the
@@ -1346,6 +1565,9 @@ export function mountIntakeDrawer(config = {}) {
     list: ['M4 6h16', 'M4 12h16', 'M4 18h10'],
     region: ['M4 8V4h4', 'M16 4h4v4', 'M20 16v4h-4', 'M8 20H4v-4'],
     external: ['M14 4h6v6', 'M20 4 10 14', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],
+    paperclip: ['m21 11-8.6 8.6a5 5 0 0 1-7.1-7.1l8.6-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4L15.5 7'],
+    trash: ['M4 7h16', 'M10 11v6', 'M14 11v6', 'M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12', 'M9 7V4h6v3'],
+    play: ['M8 5v14l11-7z'],
   }
 
   /** Target icon: crosshair paths plus two circles. */
@@ -1511,19 +1733,33 @@ export function mountIntakeDrawer(config = {}) {
       targetIcon({ class: 'ai2h-intake-target__icon' }),
       el('span', {
         className: 'ai2h-intake-target__title',
-        text: compose ? 'Décrivez le changement' : 'Cliquez sur l’élément à modifier',
+        text: targeting.editId
+          ? compose
+            ? 'Modifiez le changement'
+            : 'Cliquez sur le nouvel élément'
+          : compose
+            ? 'Décrivez le changement'
+            : 'Cliquez sur l’élément à modifier',
       }),
       el('span', { className: 'ai2h-intake-target__sep' }),
       compose ? null : hint('↑', 'Élément parent'),
-      hint('Échap', compose ? 'Annuler' : 'Quitter'),
+      hint('Échap', targeting.editId ? 'Annuler' : compose ? 'Annuler' : 'Quitter'),
       compose
         ? null
-        : el('button', {
-            type: 'button',
-            className: 'ai2h-intake-target__btn',
-            text: 'Dessiner une zone',
-            onClick: drawTargetRegion,
-          }),
+        : el(
+            'button',
+            {
+              type: 'button',
+              className: 'ai2h-intake-target__btn',
+              title: 'Dessiner une zone',
+              'aria-label': 'Dessiner une zone',
+              onClick: drawTargetRegion,
+            },
+            [
+              svgIcon(ICONS.region, { class: 'ai2h-intake-target__btn-icon' }),
+              el('span', { className: 'ai2h-intake-target__btn-text', text: 'Dessiner une zone' }),
+            ]
+          ),
       count > 0
         ? el('button', {
             type: 'button',
@@ -1539,7 +1775,7 @@ export function mountIntakeDrawer(config = {}) {
           className: 'ai2h-intake-target__close',
           'aria-label': 'Quitter le ciblage',
           title: 'Quitter',
-          onClick: () => stopTargeting(),
+          onClick: () => exitTargeting(),
         },
         [svgIcon(ICONS.close)]
       ),
@@ -1579,7 +1815,8 @@ export function mountIntakeDrawer(config = {}) {
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopImmediatePropagation()
-      if (targeting.selected) backToHover()
+      if (targeting.editId) finishTargeting()
+      else if (targeting.selected) backToHover()
       else stopTargeting()
       return
     }
@@ -1608,8 +1845,9 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
-  function startTargeting() {
-    if (targeting || state.capturing) return
+  /** `editId`: a target of the list being changed instead of a new one. */
+  function startTargeting({ editId = null } = {}) {
+    if (targeting) return
     state.menuOpen = false
     state.open = false
     state.closing = false
@@ -1639,6 +1877,7 @@ export function mountIntakeDrawer(config = {}) {
       selected: null,
       drawing: false,
       frame: 0,
+      editId,
     }
     renderTargetToolbar()
     document.documentElement.classList.add('ai2h-intake-targeting')
@@ -1655,7 +1894,7 @@ export function mountIntakeDrawer(config = {}) {
   function stopTargeting() {
     if (!targeting) return
     if (targeting.frame) cancelAnimationFrame(targeting.frame)
-    if (targeting.selected?.cropUrl) URL.revokeObjectURL(targeting.selected.cropUrl)
+    releaseSelected(targeting.selected)
     targeting.popoverObserver?.disconnect()
     targeting.root.remove()
     targeting = null
@@ -1672,10 +1911,150 @@ export function mountIntakeDrawer(config = {}) {
     render()
   }
 
+  /** Leaves targeting: back to the drawer when editing a change, else to the page. */
+  function exitTargeting() {
+    if (targeting?.editId) finishTargeting()
+    else stopTargeting()
+  }
+
+  /** Frees a selection's capture, unless it still belongs to a target of the list. */
+  function releaseSelected(selected) {
+    if (selected?.cropUrl && !selected.reused) URL.revokeObjectURL(selected.cropUrl)
+  }
+
+  /**
+   * Pencil of a targeted change: targets its element again, with the description
+   * ready to edit. A change picked on another page opens that page first. When
+   * the element cannot be found, only the description dialog opens.
+   */
+  function editTarget(target) {
+    if (target.locator && !isCurrentPage(target.pageUrl) && samePagePath(target.pageUrl || '')) {
+      editTargetOnItsPage(target)
+      return
+    }
+    const found =
+      target.locator && isCurrentPage(target.pageUrl)
+        ? findLocated(target.locator, { strict: true })
+        : null
+    openEditTargeting(target, found)
+  }
+
+  let editNavSeq = 0
+
+  function waitFor(check, timeoutMs, intervalMs = 100) {
+    return new Promise((resolve) => {
+      const started = Date.now()
+      const tick = () => {
+        const result = check()
+        if (result) resolve(result)
+        else if (Date.now() - started >= timeoutMs) resolve(null)
+        else setTimeout(tick, intervalMs)
+      }
+      tick()
+    })
+  }
+
+  /**
+   * Opens a page through a link click, so a client-side router (Astro view
+   * transitions and the like) handles it and the changes being written survive.
+   */
+  function softNavigate(url) {
+    const link = el('a', { href: url, hidden: 'true' })
+    document.body.append(link)
+    link.click()
+    link.remove()
+  }
+
+  const PENDING_EDIT_KEY = `ai2h-intake:edit-target:${apiBase}`
+
+  async function editTargetOnItsPage(target) {
+    const token = ++editNavSeq
+    state.menuOpen = false
+    closeDrawer()
+    // Without a client-side router the page reloads: the next one resumes the edit.
+    try {
+      sessionStorage.setItem(PENDING_EDIT_KEY, JSON.stringify({ targetId: target.id, at: Date.now() }))
+    } catch {
+      // storage unavailable
+    }
+    let pageLoaded = false
+    const onPageLoad = () => {
+      pageLoaded = true
+    }
+    document.addEventListener('astro:page-load', onPageLoad)
+    softNavigate(samePagePath(target.pageUrl))
+    const arrived = await waitFor(() => isCurrentPage(target.pageUrl), REVEAL_WAIT_MS)
+    // Astro swaps the page after the address changes: wait for it, or settle briefly elsewhere.
+    if (arrived) await waitFor(() => pageLoaded, 600)
+    document.removeEventListener('astro:page-load', onPageLoad)
+    // Still this page (client-side navigation): the edit goes on here.
+    try {
+      sessionStorage.removeItem(PENDING_EDIT_KEY)
+    } catch {
+      // storage unavailable
+    }
+    if (token !== editNavSeq) return
+    const found = arrived
+      ? await waitFor(() => findLocated(target.locator, { strict: true }), REVEAL_WAIT_MS, 150)
+      : null
+    if (token !== editNavSeq || targeting) return
+    if (!state.targets.some((item) => item.id === target.id)) return
+    openEditTargeting(target, found)
+  }
+
+  /** After a full page load opened by "edit": select the change's element on this page. */
+  async function resumePendingEdit() {
+    let pending = null
+    try {
+      pending = JSON.parse(sessionStorage.getItem(PENDING_EDIT_KEY) || 'null')
+      sessionStorage.removeItem(PENDING_EDIT_KEY)
+    } catch {
+      return
+    }
+    if (!pending || Date.now() - (pending.at || 0) > 60_000) return
+    const target = state.targets.find((item) => item.id === pending.targetId)
+    if (!target || !isCurrentPage(target.pageUrl)) return
+    const token = ++editNavSeq
+    const found = await waitFor(
+      () => findLocated(target.locator, { strict: true }),
+      REVEAL_WAIT_MS,
+      150
+    )
+    if (token !== editNavSeq || targeting) return
+    if (!state.targets.some((item) => item.id === target.id)) return
+    openEditTargeting(target, found)
+  }
+
+  function openEditTargeting(target, found) {
+    startTargeting({ editId: target.id })
+    if (!targeting) return
+    if (found?.node) {
+      found.node.scrollIntoView({ block: 'center', inline: 'nearest' })
+    } else if (found?.region) {
+      window.scrollTo({ top: Math.max(0, found.region.y - window.innerHeight / 2 + found.region.height / 2) })
+    }
+    targeting.selected = {
+      node: found?.node || null,
+      region: found?.region || null,
+      label: target.label,
+      crop: target.crop,
+      page: target.page,
+      cropUrl: target.cropUrl,
+      captureError: target.captureError,
+      capturing: false,
+      capture: Promise.resolve(),
+      reused: true,
+      lost: !found,
+    }
+    renderTargetToolbar()
+    drawTargetFrame()
+    openTargetPopover({ desc: target.desc })
+  }
+
   function finishTargeting() {
     stopTargeting()
     state.tab = 'create'
-    state.targetError = ''
+    state.createError = ''
     openDrawer('create')
   }
 
@@ -1805,7 +2184,7 @@ export function mountIntakeDrawer(config = {}) {
 
   function backToHover() {
     if (!targeting) return
-    if (targeting.selected?.cropUrl) URL.revokeObjectURL(targeting.selected.cropUrl)
+    releaseSelected(targeting.selected)
     targeting.selected = null
     targeting.popoverObserver?.disconnect()
     targeting.popoverObserver = null
@@ -1848,8 +2227,9 @@ export function mountIntakeDrawer(config = {}) {
     textarea.dispatchEvent(new Event('input', { bubbles: true }))
   }
 
-  function openTargetPopover() {
+  function openTargetPopover({ desc = '' } = {}) {
     if (!targeting?.selected) return
+    const editing = Boolean(targeting.editId)
     targeting.popover?.remove()
     const selected = targeting.selected
     const error = el('p', { className: 'ai2h-intake-pop__error', hidden: 'true' })
@@ -1857,6 +2237,7 @@ export function mountIntakeDrawer(config = {}) {
       id: 'ai2h-intake-target-desc',
       rows: '3',
       placeholder: 'Ex. : mettre ce bouton en vert',
+      value: desc,
       onInput: () => {
         error.hidden = true
       },
@@ -1865,12 +2246,12 @@ export function mountIntakeDrawer(config = {}) {
       type: 'button',
       className: 'ai2h-intake-pop__btn ai2h-intake-pop__btn--primary',
       onClick: () => addTarget({ finish: true }),
-    }, [el('span', { text: 'Ajouter' }), el('kbd', { text: SUBMIT_HINT })])
+    }, [el('span', { text: editing ? 'Enregistrer' : 'Ajouter' }), el('kbd', { text: SUBMIT_HINT })])
     const moreBtn = el('button', {
       type: 'button',
       className: 'ai2h-intake-pop__btn',
-      text: '+ Autre élément',
-      onClick: () => addTarget({ finish: false }),
+      text: editing ? 'Annuler' : '+ Autre élément',
+      onClick: () => (editing ? finishTargeting() : addTarget({ finish: false })),
     })
 
     const pop = el('div', { className: 'ai2h-intake-pop', role: 'dialog', 'aria-label': 'Décrire le changement' }, [
@@ -1879,10 +2260,16 @@ export function mountIntakeDrawer(config = {}) {
         el('button', {
           type: 'button',
           className: 'ai2h-intake-pop__link',
-          text: 'Changer',
+          text: selected.lost ? 'Cibler à nouveau' : 'Changer',
           onClick: backToHover,
         }),
       ]),
+      selected.lost
+        ? el('p', {
+            className: 'ai2h-intake-pop__notice',
+            text: 'Élément introuvable sur cette page. Vous pouvez modifier la description ou cibler un autre élément.',
+          })
+        : null,
       el('div', { className: 'ai2h-intake-pop__shot' }),
       el('label', { className: 'ai2h-intake-pop__field', for: 'ai2h-intake-target-desc' }, [
         el('span', { text: 'Que faut-il changer ?' }),
@@ -1918,7 +2305,10 @@ export function mountIntakeDrawer(config = {}) {
     targeting.popoverParts = { textarea, error, addBtn, moreBtn }
     renderPopoverShot()
     positionPopover()
-    requestAnimationFrame(() => textarea.focus())
+    requestAnimationFrame(() => {
+      textarea.focus()
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+    })
   }
 
   async function addTarget({ finish }) {
@@ -1943,17 +2333,33 @@ export function mountIntakeDrawer(config = {}) {
     }
     if (!targeting || targeting.selected !== selected) return
 
-    state.targets.push({
-      id: `target-${Date.now()}-${++targetSeq}`,
+    const editIndex = targeting.editId
+      ? state.targets.findIndex((item) => item.id === targeting.editId)
+      : -1
+    const previous = editIndex >= 0 ? state.targets[editIndex] : null
+    const kept = previous && selected.lost
+    const entry = {
+      id: previous ? previous.id : `target-${Date.now()}-${++targetSeq}`,
       label: selected.label,
       desc,
       crop: selected.crop,
       page: selected.page,
       cropUrl: selected.cropUrl,
       captureError: selected.captureError,
-      pageUrl: location.href,
-    })
-    selected.cropUrl = '' // now owned by the target
+      // An element not found again keeps where it was picked.
+      pageUrl: kept ? previous.pageUrl : location.href,
+      locator: kept ? previous.locator : makeLocator(selected),
+      // Files attached on the card stay with the change when it is edited.
+      files: previous?.files || [],
+    }
+    if (previous) {
+      if (!selected.reused && previous.cropUrl) URL.revokeObjectURL(previous.cropUrl)
+      state.targets.splice(editIndex, 1, entry)
+    } else {
+      state.targets.push(entry)
+    }
+    saveTargetsMemory()
+    selected.reused = true // the capture now belongs to the target
     if (finish) {
       finishTargeting()
     } else {
@@ -1961,74 +2367,366 @@ export function mountIntakeDrawer(config = {}) {
     }
   }
 
+  /** Frees a target's object URLs (its capture and attached files). */
+  function releaseTarget(target) {
+    if (!target) return
+    if (target.cropUrl) URL.revokeObjectURL(target.cropUrl)
+    for (const entry of target.files || []) {
+      if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl)
+    }
+  }
+
   function removeTarget(id) {
     const target = state.targets.find((item) => item.id === id)
-    if (target?.cropUrl) URL.revokeObjectURL(target.cropUrl)
+    releaseTarget(target)
     state.targets = state.targets.filter((item) => item.id !== id)
-    if (state.targetEditId === id) state.targetEditId = null
+    saveTargetsMemory()
     render()
   }
 
   function clearTargets() {
-    for (const target of state.targets) {
-      if (target.cropUrl) URL.revokeObjectURL(target.cropUrl)
-    }
+    for (const target of state.targets) releaseTarget(target)
     state.targets = []
-    state.targetContext = ''
-    state.groupTargets = false
-    state.targetEditId = null
+    saveTargetsMemory()
   }
 
-  function targetBody(target, index, files) {
-    const names = files.map((file) => file.name).join(', ')
+  function targetBody(target, index, captures) {
+    const names = captures.map((file) => file.name).join(', ')
     const where = target.label === 'Zone dessinée' ? 'Zone dessinée sur la page' : `Élément ciblé : ${target.label}`
-    return `${target.desc}\n\n${where}${names ? ` (captures : ${names})` : ''}.`
+    const attached = (target.files || []).map((entry) => entry.file.name).join(', ')
+    return (
+      `${target.desc}\n\n${where}${names ? ` (captures : ${names})` : ''}.` +
+      (attached ? `\nFichiers joints : ${attached}.` : '')
+    )
   }
 
-  function targetFiles(target, index) {
+  /** Captures taken when the element was picked. */
+  function targetCaptures(target, index) {
     const files = []
     if (target.crop) files.push(new File([target.crop], `target-${index}-element.png`, { type: 'image/png' }))
     if (target.page) files.push(new File([target.page], `target-${index}-page.png`, { type: 'image/png' }))
     return files
   }
 
-  /** Builds the requests to send: one per change, or one for all when grouped. */
+  /** Builds the requests to send: one per change. */
   function targetRequests() {
-    const context = state.targetContext.trim()
+    const context = String(state.bodyDraft || '').trim()
     const contextBlock = context ? `\n\nContexte : ${context}` : ''
-    if (state.groupTargets && state.targets.length > 1) {
-      const files = []
-      const parts = state.targets.map((target, i) => {
-        const own = targetFiles(target, i + 1)
-        files.push(...own)
-        return `${i + 1}. ${targetBody(target, i + 1, own)}`
-      })
-      return [
-        {
-          title: `${state.targets.length} changements sur la page`,
-          ids: state.targets.map((target) => target.id),
-          body: `${parts.join('\n\n')}${contextBlock}`,
-          files,
-          pageUrl: state.targets[0].pageUrl,
-        },
-      ]
-    }
+    // Files added before any change was targeted: every request gets them.
+    const shared = state.files.map((entry) => entry.file)
+    const attachedTo = (target) => (target.files || []).map((entry) => entry.file)
     return state.targets.map((target) => {
-      const files = targetFiles(target, 1)
+      const captures = targetCaptures(target, 1)
       return {
         title: truncate(target.desc.replace(/\s+/g, ' ').trim(), 80),
         ids: [target.id],
-        body: `${targetBody(target, 1, files)}${contextBlock}`,
-        files,
+        body: `${targetBody(target, 1, captures)}${contextBlock}`,
+        files: [...captures, ...attachedTo(target), ...shared],
         pageUrl: target.pageUrl,
+        locators: [target.locator],
       }
     })
   }
 
+  /* -------------------------------------------------------------------------
+   * Element memory: which element each targeted request was about. Kept in
+   * this browser only (localStorage), never sent to the backend.
+   * ------------------------------------------------------------------------- */
+
+  const LOCATORS_KEY = `ai2h-intake:targets:${apiBase}`
+  const PENDING_REVEAL_KEY = `ai2h-intake:reveal-target:${apiBase}`
+  const LOCATORS_MAX = 200
+  const REVEAL_WAIT_MS = 5000
+  const REVEAL_SHOW_MS = 4000
+
+  function normText(node) {
+    const raw = node instanceof HTMLElement ? node.innerText : node.textContent
+    return String(raw || '').replace(/\s+/g, ' ').trim().slice(0, 160)
+  }
+
+  /** CSS path from the nearest ancestor with a unique id, else from <body>. */
+  function cssPath(node) {
+    const parts = []
+    let current = node
+    while (current instanceof Element && current !== document.documentElement) {
+      if (current.id) {
+        const idSelector = `#${CSS.escape(current.id)}`
+        if (document.querySelectorAll(idSelector).length === 1) {
+          parts.unshift(idSelector)
+          break
+        }
+      }
+      const tag = current.localName
+      let index = 1
+      for (let sib = current.previousElementSibling; sib; sib = sib.previousElementSibling) {
+        if (sib.localName === tag) index += 1
+      }
+      parts.unshift(`${CSS.escape(tag)}:nth-of-type(${index})`)
+      current = current.parentElement
+    }
+    return parts.join(' > ')
+  }
+
+  /** What is needed to find a picked element (or drawn zone) again later. */
+  function makeLocator(selected) {
+    if (selected.region) {
+      const { x, y, width, height } = selected.region
+      return { label: selected.label, region: { x, y, width, height } }
+    }
+    const node = selected.node
+    if (!(node instanceof Element)) return null
+    try {
+      return { label: selected.label, selector: cssPath(node), tag: node.localName, text: normText(node) }
+    } catch {
+      return null
+    }
+  }
+
+  function readLocators() {
+    try {
+      const data = JSON.parse(localStorage.getItem(LOCATORS_KEY) || '{}')
+      return data && typeof data === 'object' ? data : {}
+    } catch {
+      return {}
+    }
+  }
+
+  function writeLocators(data) {
+    const ids = Object.keys(data)
+    if (ids.length > LOCATORS_MAX) {
+      ids
+        .sort((a, b) => (data[a].savedAt || 0) - (data[b].savedAt || 0))
+        .slice(0, ids.length - LOCATORS_MAX)
+        .forEach((id) => delete data[id])
+    }
+    try {
+      localStorage.setItem(LOCATORS_KEY, JSON.stringify(data))
+    } catch {
+      // quota / private mode
+    }
+  }
+
+  function rememberLocators(intakeId, pageUrl, locators) {
+    const elements = locators.filter(Boolean)
+    if (!intakeId || elements.length === 0) return
+    const data = readLocators()
+    data[intakeId] = { pageUrl, elements, savedAt: Date.now() }
+    writeLocators(data)
+  }
+
+  /** Drops entries of requests the server no longer lists (only when the list is complete). */
+  function pruneLocators() {
+    if (state.listTotal > state.intakes.length) return
+    const data = readLocators()
+    const known = new Set(state.intakes.map((item) => item.intake_id))
+    let changed = false
+    for (const id of Object.keys(data)) {
+      if (!known.has(id)) {
+        delete data[id]
+        changed = true
+      }
+    }
+    if (changed) writeLocators(data)
+  }
+
+  function locatorEntry(intakeId) {
+    const entry = readLocators()[intakeId]
+    if (!entry || !Array.isArray(entry.elements) || entry.elements.length === 0) return null
+    return samePagePath(entry.pageUrl || '') ? entry : null
+  }
+
+  function isCurrentPage(url) {
+    try {
+      const target = new URL(url, location.href)
+      return (
+        target.origin === location.origin &&
+        target.pathname === location.pathname &&
+        target.search === location.search
+      )
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * The element for a locator: same path and text, else same text, else (unless
+   * `strict`) same path and tag, as a request carried out may have changed the text.
+   */
+  function findLocated(locator, { strict = false } = {}) {
+    if (locator.region) return { region: locator.region }
+    let byPath = null
+    try {
+      byPath = locator.selector ? document.querySelector(locator.selector) : null
+    } catch {
+      byPath = null
+    }
+    if (byPath && isOwnNode(byPath)) byPath = null
+    if (byPath && locator.text && normText(byPath) === locator.text) return { node: byPath }
+    if (locator.text && locator.tag) {
+      for (const node of document.getElementsByTagName(locator.tag)) {
+        if (!isOwnNode(node) && normText(node) === locator.text) return { node }
+      }
+    }
+    if (strict && locator.text) return null
+    if (byPath && byPath.localName === locator.tag) return { node: byPath }
+    return null
+  }
+
+  function locatedRect(found) {
+    if (found.region) {
+      return {
+        left: found.region.x - window.scrollX,
+        top: found.region.y - window.scrollY,
+        width: found.region.width,
+        height: found.region.height,
+      }
+    }
+    if (!found.node.isConnected) return null
+    return found.node.getBoundingClientRect()
+  }
+
+  let revealCleanup = null
+
+  function showRevealToast(text) {
+    const toast = el('div', { className: 'ai2h-intake-reveal__toast', role: 'status', text })
+    const layer = el('div', { className: 'ai2h-intake-reveal' }, [toast])
+    document.body.append(layer)
+    setTimeout(() => layer.remove(), REVEAL_SHOW_MS)
+  }
+
+  /** Frames the found elements for a few seconds; a click or Escape dismisses it. */
+  function highlightLocated(found, title) {
+    if (revealCleanup) revealCleanup()
+    const layer = el('div', { className: 'ai2h-intake-reveal' })
+    const frames = found.map(() => el('div', { className: 'ai2h-intake-reveal__frame' }))
+    const label = el('div', { className: 'ai2h-intake-reveal__label', text: title })
+    layer.append(...frames, label)
+    document.body.append(layer)
+
+    let raf = 0
+    const draw = () => {
+      found.forEach((item, i) => {
+        const rect = locatedRect(item)
+        const frame = frames[i]
+        if (!rect || rect.width < 1 || rect.height < 1) {
+          frame.hidden = true
+          return
+        }
+        const pad = 4
+        frame.hidden = false
+        frame.style.left = `${rect.left - pad}px`
+        frame.style.top = `${rect.top - pad}px`
+        frame.style.width = `${rect.width + pad * 2}px`
+        frame.style.height = `${rect.height + pad * 2}px`
+        if (i === 0) {
+          const above = rect.top - pad - 34
+          label.style.left = `${Math.max(8, Math.min(rect.left - pad, window.innerWidth - 320))}px`
+          label.style.top = `${above >= 8 ? above : rect.top + rect.height + pad + 6}px`
+        }
+      })
+      raf = requestAnimationFrame(draw)
+    }
+
+    const first = found[0]
+    if (first.node) {
+      first.node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
+    } else {
+      window.scrollTo({
+        top: Math.max(0, first.region.y - window.innerHeight / 2 + first.region.height / 2),
+        behavior: 'smooth',
+      })
+    }
+    draw()
+
+    const timer = setTimeout(() => cleanup(), REVEAL_SHOW_MS)
+    const onKey = (event) => {
+      if (event.key === 'Escape') cleanup()
+    }
+    const onPointer = () => cleanup()
+    function cleanup() {
+      cancelAnimationFrame(raf)
+      clearTimeout(timer)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('pointerdown', onPointer, true)
+      layer.remove()
+      if (revealCleanup === cleanup) revealCleanup = null
+    }
+    window.addEventListener('keydown', onKey, true)
+    // Ignore the click that opened the reveal.
+    setTimeout(() => window.addEventListener('pointerdown', onPointer, true), 0)
+    revealCleanup = cleanup
+  }
+
+  /** Frames the elements, waiting up to `waitMs` for them (a page just opened may render late). */
+  async function revealOnThisPage(entry, title, waitMs = 0) {
+    const started = Date.now()
+    let found = []
+    for (;;) {
+      found = entry.elements.map(findLocated).filter(Boolean)
+      if (found.length === entry.elements.length || Date.now() - started >= waitMs) break
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    if (found.length === 0) {
+      showRevealToast('Élément introuvable sur cette page : elle a peut-être changé.')
+      return
+    }
+    highlightLocated(found, title)
+  }
+
+  /** "Voir l'élément": on this page frame it now, else open its page and frame it there. */
+  function revealIntakeTarget(item) {
+    const entry = locatorEntry(item.intake_id)
+    if (!entry) return
+    const title = itemTitle(item)
+    if (isCurrentPage(entry.pageUrl)) {
+      state.menuOpen = false
+      closeDrawer()
+      revealOnThisPage(entry, title)
+      return
+    }
+    try {
+      sessionStorage.setItem(
+        PENDING_REVEAL_KEY,
+        JSON.stringify({ intakeId: item.intake_id, title, at: Date.now() })
+      )
+    } catch {
+      // storage unavailable: the page still opens
+    }
+    location.assign(samePagePath(entry.pageUrl))
+  }
+
+  /** After "Voir l'élément" opened another page: frame the element there. */
+  function resumePendingReveal() {
+    let pending = null
+    try {
+      pending = JSON.parse(sessionStorage.getItem(PENDING_REVEAL_KEY) || 'null')
+      sessionStorage.removeItem(PENDING_REVEAL_KEY)
+    } catch {
+      return
+    }
+    if (!pending || Date.now() - (pending.at || 0) > 60_000) return
+    const entry = locatorEntry(pending.intakeId)
+    if (!entry || !isCurrentPage(entry.pageUrl)) return
+    revealOnThisPage(entry, String(pending.title || ''), REVEAL_WAIT_MS)
+  }
+
+  function renderRevealLink(item) {
+    if (!locatorEntry(item.intake_id)) return null
+    return el(
+      'button',
+      {
+        type: 'button',
+        className: 'ai2h-intake-card__link',
+        onClick: () => revealIntakeTarget(item),
+      },
+      [targetIcon(), el('span', { text: 'Voir l’élément' })]
+    )
+  }
+
   async function submitTargets() {
-    if (state.sendingTargets || state.targets.length === 0) return
-    state.sendingTargets = true
-    state.targetError = ''
+    if (state.submitting || state.targets.length === 0) return
+    state.submitting = true
+    state.createError = ''
     render()
 
     let sent = 0
@@ -2048,25 +2746,29 @@ export function mountIntakeDrawer(config = {}) {
           body: payload,
         })
         if (!response.ok) throw new Error(await errorMessage(response, 'Échec de l’envoi'))
+        const created = await response.json().catch(() => null)
+        rememberLocators(created?.intake_id, request.pageUrl, request.locators)
         // Drop what is sent, so a retry after an error does not send it twice.
         for (const id of request.ids) {
-          const target = state.targets.find((item) => item.id === id)
-          if (target?.cropUrl) URL.revokeObjectURL(target.cropUrl)
+          releaseTarget(state.targets.find((item) => item.id === id))
         }
         state.targets = state.targets.filter((item) => !request.ids.includes(item.id))
+        saveTargetsMemory()
         sent += 1
       }
       clearTargets()
+      await resetCreateForm()
+      state.createKind = ''
       state.trackOk = sent > 1 ? `${sent} demandes envoyées` : 'Demande envoyée'
       state.trackFilter = 'progress'
       state.tab = 'track'
       saveMemory()
       await loadIntakes()
     } catch (error) {
-      state.targetError = error instanceof Error ? error.message : 'Échec de l’envoi'
-      if (sent > 0) state.targetError = `${sent} envoyée(s). ${state.targetError}`
+      state.createError = error instanceof Error ? error.message : 'Échec de l’envoi'
+      if (sent > 0) state.createError = `${sent} envoyée(s). ${state.createError}`
     } finally {
-      state.sendingTargets = false
+      state.submitting = false
       render()
     }
   }
@@ -2092,100 +2794,120 @@ export function mountIntakeDrawer(config = {}) {
     return node
   }
 
-  function renderScreenshotField() {
-    const fileInput = el('input', {
-      id: 'ai2h-intake-files',
-      className: 'ai2h-intake-file-input',
-      type: 'file',
-      accept: 'image/*',
-      multiple: 'true',
-      onChange: onFilesSelected,
+  function formatBytes(bytes) {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace('.', ',')} Mo`
+    if (bytes >= 1024) return `${Math.round(bytes / 1024)} Ko`
+    return `${bytes} o`
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.round(seconds)
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+  }
+
+  /** Asks for a yes before a deletion; `key` names what would be deleted, null cancels. */
+  function askConfirm(key) {
+    state.confirm = key
+    render()
+    if (key) {
+      const button = document.querySelector('.ai2h-intake-confirm__no')
+      if (button) button.focus({ preventScroll: true })
+    }
+  }
+
+  /** Inline "are you sure" bar: the question, a red yes, and a way out. */
+  function renderConfirm(question, yesLabel, onYes) {
+    return el('div', { className: 'ai2h-intake-confirm', role: 'alertdialog', 'aria-label': question }, [
+      el('span', { className: 'ai2h-intake-confirm__text', text: question }),
+      el('div', { className: 'ai2h-intake-confirm__actions' }, [
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-confirm__no',
+          text: 'Annuler',
+          onClick: () => askConfirm(null),
+        }),
+        el('button', {
+          type: 'button',
+          className: 'ai2h-intake-confirm__yes',
+          text: yesLabel,
+          onClick: () => {
+            state.confirm = null
+            onYes()
+          },
+        }),
+      ]),
+    ])
+  }
+
+  /** One attached file: thumbnail (opens it), name, kind and size, remove (no confirmation). */
+  function renderFileRow(entry, onRemove) {
+    const video = isVideoFile(entry.file)
+    const meta = el('span', {
+      className: 'ai2h-intake-file__meta',
+      text: `${video ? 'Vidéo' : 'Image'} · ${formatBytes(entry.file.size)}`,
     })
-
-    const previews =
-      state.files.length === 0
-        ? el('p', {
-            className: 'ai2h-intake-shot-empty',
-            text: 'Aucune capture pour le moment',
-          })
-        : el(
-            'div',
-            { className: 'ai2h-intake-previews' },
-            state.files.map((entry) =>
-              el('div', { className: 'ai2h-intake-preview' }, [
-                el('img', { src: entry.previewUrl, alt: entry.file.name }),
-                el(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'ai2h-intake-preview__remove',
-                    'aria-label': 'Supprimer la capture',
-                    title: 'Supprimer',
-                    onClick: () => removeFile(entry.id),
-                  },
-                  [
-                    svgIcon(['M18 6 6 18', 'm6 6 12 12']),
-                  ]
-                ),
-              ])
-            )
-          )
-
-    return el('div', { className: 'ai2h-intake-field' }, [
-      el('label', { text: 'Captures d’écran' }),
+    const thumb = video
+      ? el('video', { src: entry.previewUrl, preload: 'metadata', muted: 'true', playsinline: 'true' })
+      : el('img', { src: entry.previewUrl, alt: '' })
+    if (video) {
+      thumb.muted = true
+      thumb.addEventListener('loadedmetadata', () => {
+        if (!Number.isFinite(thumb.duration)) return
+        meta.textContent = `Vidéo · ${formatDuration(thumb.duration)} · ${formatBytes(entry.file.size)}`
+      })
+    }
+    return el('div', { className: 'ai2h-intake-file' }, [
       el(
-        'div',
+        'a',
         {
-          className: 'ai2h-intake-shot',
-          onDragover: (event) => {
-            event.preventDefault()
-            event.currentTarget.classList.add('is-dragover')
-          },
-          onDragleave: (event) => {
-            event.currentTarget.classList.remove('is-dragover')
-          },
-          onDrop: (event) => {
-            event.preventDefault()
-            event.currentTarget.classList.remove('is-dragover')
-            addImageFiles(event.dataTransfer && event.dataTransfer.files)
-          },
+          className: `ai2h-intake-file__thumb${video ? ' is-video' : ''}`,
+          href: entry.previewUrl,
+          target: '_blank',
+          rel: 'noopener',
+          title: `Ouvrir ${entry.file.name}`,
         },
-        [
-          el('p', {
-            className: 'ai2h-intake-shot__title',
-            text: 'Ajouter une preuve visuelle',
-          }),
-          el('p', {
-            className: 'ai2h-intake-shot__hint',
-            text: 'Capturez une zone de cette page, ou importez des images',
-          }),
-          el('div', { className: 'ai2h-intake-shot__actions' }, [
-            el('button', {
-              type: 'button',
-              className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
-              text: 'Capturer une zone',
-              onClick: (event) => {
-                event.preventDefault()
-                captureRegion()
-              },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
-              text: 'Importer des fichiers',
-              onClick: (event) => {
-                event.preventDefault()
-                fileInput.click()
-              },
-            }),
-          ]),
-          fileInput,
-          previews,
-        ]
+        [thumb, video ? el('span', { className: 'ai2h-intake-file__play' }, [svgIcon(ICONS.play)]) : null]
+      ),
+      el('div', { className: 'ai2h-intake-file__info' }, [
+        el('span', { className: 'ai2h-intake-file__name', text: entry.file.name, title: entry.file.name }),
+        meta,
+      ]),
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'ai2h-intake-iconbtn ai2h-intake-iconbtn--sm',
+          'aria-label': `Retirer ${entry.file.name}`,
+          title: 'Retirer',
+          onClick: onRemove,
+        },
+        [svgIcon(ICONS.close)]
       ),
     ])
   }
 
+  /** Attached files of a request or of one targeted change. */
+  function renderAttachments(entries, onRemove) {
+    if (!entries || entries.length === 0) return null
+    return el(
+      'div',
+      { className: 'ai2h-intake-files' },
+      entries.map((entry) => renderFileRow(entry, () => onRemove(entry.id)))
+    )
+  }
+
+  function renderAttachButton(onFiles) {
+    return el(
+      'button',
+      {
+        type: 'button',
+        className: 'ai2h-intake-attach',
+        title: `Images ou vidéos, ${UPLOAD_MAX_BYTES / (1024 * 1024)} Mo max. par fichier`,
+        onClick: () => pickFiles(onFiles),
+      },
+      [svgIcon(ICONS.paperclip), el('span', { text: 'Joindre des fichiers' })]
+    )
+  }
 
   const CREATE_COPY = {
     '': {
@@ -2205,43 +2927,122 @@ export function mountIntakeDrawer(config = {}) {
     },
   }
 
+  function renderTargetItem(target) {
+    const onFiles = (files) => addTargetFiles(target, files)
+    const files = target.files || []
+    const deleting = state.confirm === `target:${target.id}`
+    return el('article', { className: `ai2h-intake-change${deleting ? ' is-deleting' : ''}`, ...dropProps(onFiles) }, [
+      el('div', { className: 'ai2h-intake-change__head' }, [
+        el('div', { className: 'ai2h-intake-change__shot' }, [
+          target.cropUrl
+            ? el('img', { src: target.cropUrl, alt: `Capture de ${target.label}` })
+            : targetIcon(),
+        ]),
+        el('div', { className: 'ai2h-intake-change__where' }, [
+          el('span', {
+            className: 'ai2h-intake-change__kicker',
+            text: target.label === 'Zone dessinée' ? 'Zone' : 'Élément',
+          }),
+          el('span', { className: 'ai2h-intake-change__label', text: target.label, title: target.label }),
+        ]),
+        el('div', { className: 'ai2h-intake-change__tools' }, [
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'ai2h-intake-iconbtn',
+              'aria-label': 'Modifier ce changement',
+              title: 'Modifier',
+              onClick: () => editTarget(target),
+            },
+            [svgIcon(ICONS.pencil)]
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'ai2h-intake-iconbtn ai2h-intake-iconbtn--danger',
+              'aria-label': 'Supprimer ce changement',
+              title: 'Supprimer',
+              onClick: () => askConfirm(`target:${target.id}`),
+            },
+            [svgIcon(ICONS.trash)]
+          ),
+        ]),
+      ]),
+      el('p', { className: 'ai2h-intake-change__desc', text: target.desc }),
+      target.captureError ? el('p', { className: 'ai2h-intake-change__warn', text: target.captureError }) : null,
+      renderAttachments(files, (id) => removeTargetFile(target, id)),
+      deleting
+        ? renderConfirm(
+            files.length
+              ? `Supprimer ce changement et ${files.length > 1 ? `ses ${files.length} fichiers` : 'son fichier'} ?`
+              : 'Supprimer ce changement ?',
+            'Supprimer',
+            () => removeTarget(target.id)
+          )
+        : el('div', { className: 'ai2h-intake-change__foot' }, [renderAttachButton(onFiles)]),
+    ])
+  }
+
+  function renderTargetButton(count) {
+    return el(
+      'button',
+      {
+        type: 'button',
+        className: 'ai2h-intake-ghost',
+        title: 'Raccourci : C',
+        onClick: () => startTargeting(),
+      },
+      [
+        targetIcon(),
+        el('span', { text: count === 0 ? 'Montrer sur la page' : 'Ajouter un autre changement' }),
+        el('kbd', { className: 'ai2h-intake-ghost__kbd', text: 'C' }),
+      ]
+    )
+  }
+
+  /** The one create form: targeted changes (if any), text, screenshots, send. */
   function renderCreateForm() {
+    const count = state.targets.length
     const copy = CREATE_COPY[state.createKind] || CREATE_COPY['']
+    const busy = state.submitting
+    const sendLabel = busy
+      ? 'Envoi…'
+      : count === 0
+        ? 'Envoyer'
+        : count === 1
+          ? 'Envoyer la demande'
+          : `Envoyer ${count} demandes`
+
     return el('div', { className: 'ai2h-intake-step' }, [
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'ai2h-intake-pointcard',
-          onClick: () => startTargeting(),
-        },
-        [
-          el('span', { className: 'ai2h-intake-pointcard__icon' }, [targetIcon()]),
-          el('span', { className: 'ai2h-intake-pointcard__text' }, [
-            el('strong', { text: 'Pointer un élément de la page' }),
-            el('span', { text: 'Cliquez sur ce qu’il faut changer, on le capture pour vous.' }),
-          ]),
-          el('kbd', { className: 'ai2h-intake-pointcard__kbd', text: 'C' }),
-        ]
-      ),
-      el('h3', { className: 'ai2h-intake-step__title', text: copy.title }),
-      el('p', { className: 'ai2h-intake-step__lead', text: copy.lead }),
-      el('form', { className: 'ai2h-intake-create-form', onSubmit: submitCreate }, [
-        el('div', { className: 'ai2h-intake-field' }, [
-          el('label', { text: 'Détails', for: 'ai2h-intake-body' }),
+      // With targeted changes the list speaks for itself: no heading.
+      count === 0 ? el('h3', { className: 'ai2h-intake-step__title', text: copy.title }) : null,
+      count === 0 ? el('p', { className: 'ai2h-intake-step__lead', text: copy.lead }) : null,
+      el('form', { className: 'ai2h-intake-create-form', novalidate: 'true', onSubmit: submitCreate }, [
+        count > 0 ? el('div', { className: 'ai2h-intake-list' }, state.targets.map(renderTargetItem)) : null,
+        renderTargetButton(count),
+        el('div', { className: 'ai2h-intake-field', ...(count === 0 ? dropProps(addFiles) : {}) }, [
+          el('label', {
+            text: 'Détails de la demande',
+            for: 'ai2h-intake-body',
+          }),
           el('textarea', {
             id: 'ai2h-intake-body',
             name: 'body',
-            required: 'true',
-            placeholder: copy.placeholder,
+            className: count === 0 ? '' : 'ai2h-intake-textarea--short',
+            placeholder: count === 0 ? copy.placeholder : 'Ex. : pour la campagne de printemps',
             value: state.bodyDraft,
             onInput: (event) => {
               state.bodyDraft = event.currentTarget.value
               saveMemory()
             },
           }),
+          // Files of a request without targets. With targets, each change has its own;
+          // files added before targeting stay listed here and go with every request.
+          renderAttachments(state.files, removeFile),
+          count === 0 ? renderAttachButton(addFiles) : null,
         ]),
-        renderScreenshotField(),
         state.createError
           ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.createError })
           : null,
@@ -2249,151 +3050,29 @@ export function mountIntakeDrawer(config = {}) {
           el('button', {
             className: 'ai2h-intake-btn ai2h-intake-btn--primary ai2h-intake-btn--block',
             type: 'submit',
-            text: state.submitting ? 'Envoi…' : 'Envoyer',
-            disabled: state.submitting ? 'true' : undefined,
+            text: sendLabel,
+            disabled: busy ? 'true' : undefined,
           }),
         ]),
-      ]),
-    ])
-  }
-
-  function renderTargetItem(target) {
-    const editing = state.targetEditId === target.id
-    return el('article', { className: 'ai2h-intake-change' }, [
-      el('div', { className: 'ai2h-intake-change__shot' }, [
-        target.cropUrl
-          ? el('img', { src: target.cropUrl, alt: `Capture de ${target.label}` })
-          : el('span', { text: 'Sans image' }),
-      ]),
-      el('div', { className: 'ai2h-intake-change__body' }, [
-        el('span', { className: 'ai2h-intake-change__label', text: target.label }),
-        editing
-          ? el('textarea', {
-              className: 'ai2h-intake-change__edit',
-              'aria-label': 'Modifier la description',
-              rows: '3',
-              value: target.desc,
-              onInput: (event) => {
-                target.desc = event.currentTarget.value
-              },
-            })
-          : el('p', { className: 'ai2h-intake-change__desc', text: target.desc }),
-        target.captureError
-          ? el('p', { className: 'ai2h-intake-change__warn', text: target.captureError })
-          : null,
-      ]),
-      el('div', { className: 'ai2h-intake-change__tools' }, [
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'ai2h-intake-iconbtn',
-            'aria-label': editing ? 'Terminer la modification' : 'Modifier la description',
-            title: editing ? 'Terminer' : 'Modifier',
-            onClick: () => {
-              if (editing) {
-                target.desc = target.desc.trim() || target.desc
-                state.targetEditId = null
-              } else {
-                state.targetEditId = target.id
-              }
-              render()
-            },
-          },
-          [svgIcon(editing ? ['M5 12l5 5 9-10'] : ICONS.pencil)]
-        ),
-        el(
-          'button',
-          {
-            type: 'button',
-            className: 'ai2h-intake-iconbtn',
-            'aria-label': 'Retirer ce changement',
-            title: 'Retirer',
-            onClick: () => removeTarget(target.id),
-          },
-          [svgIcon(ICONS.close)]
-        ),
-      ]),
-    ])
-  }
-
-  function renderTargetsRecap() {
-    const count = state.targets.length
-    const grouped = state.groupTargets && count > 1
-    const sendLabel = state.sendingTargets
-      ? 'Envoi…'
-      : count === 1 || grouped
-        ? 'Envoyer la demande'
-        : `Envoyer ${count} demandes`
-    return el('div', { className: 'ai2h-intake-step' }, [
-      el('h3', {
-        className: 'ai2h-intake-step__title',
-        text: count === 1 ? '1 changement sur cette page' : `${count} changements sur cette page`,
-      }),
-      el('p', {
-        className: 'ai2h-intake-step__lead',
-        text: grouped
-          ? 'Relisez avant d’envoyer. Ils partiront en une seule demande.'
-          : 'Relisez avant d’envoyer. Chaque changement devient une demande.',
-      }),
-      el('div', { className: 'ai2h-intake-list' }, state.targets.map(renderTargetItem)),
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'ai2h-intake-ghost',
-          onClick: () => startTargeting(),
-        },
-        [targetIcon(), el('span', { text: 'Cibler un autre élément' })]
-      ),
-      el('div', { className: 'ai2h-intake-field' }, [
-        el('label', { text: 'Contexte commun (facultatif)', for: 'ai2h-intake-target-context' }),
-        el('textarea', {
-          id: 'ai2h-intake-target-context',
-          className: 'ai2h-intake-textarea--short',
-          placeholder: 'Ex. : pour la campagne de printemps',
-          value: state.targetContext,
-          onInput: (event) => {
-            state.targetContext = event.currentTarget.value
-          },
-        }),
-      ]),
-      count > 1
-        ? el('label', { className: 'ai2h-intake-check' }, [
-            el('input', {
-              type: 'checkbox',
-              checked: state.groupTargets ? 'true' : undefined,
-              onChange: (event) => {
-                state.groupTargets = event.currentTarget.checked
+        count > 0 && state.confirm === 'all'
+          ? renderConfirm(
+              count > 1 ? `Supprimer les ${count} changements ?` : 'Supprimer le changement ?',
+              'Tout supprimer',
+              () => {
+                clearTargets()
                 render()
-              },
-            }),
-            el('span', { text: 'Regrouper en une seule demande' }),
-          ])
-        : null,
-      state.targetError
-        ? el('p', { className: 'ai2h-intake-message ai2h-intake-message--error', text: state.targetError })
-        : null,
-      el('div', { className: 'ai2h-intake-actions ai2h-intake-actions--publish' }, [
-        el('button', {
-          type: 'button',
-          className: 'ai2h-intake-btn ai2h-intake-btn--primary ai2h-intake-btn--block',
-          text: sendLabel,
-          disabled: state.sendingTargets ? 'true' : undefined,
-          onClick: submitTargets,
-        }),
+              }
+            )
+          : count > 0
+            ? el('button', {
+                type: 'button',
+                className: 'ai2h-intake-textbtn',
+                text: 'Tout annuler',
+                disabled: busy ? 'true' : undefined,
+                onClick: () => askConfirm('all'),
+              })
+            : null,
       ]),
-      el('button', {
-        type: 'button',
-        className: 'ai2h-intake-textbtn',
-        text: 'Tout annuler',
-        disabled: state.sendingTargets ? 'true' : undefined,
-        onClick: () => {
-          if (!window.confirm('Retirer tous les changements ciblés ?')) return
-          clearTargets()
-          render()
-        },
-      }),
     ])
   }
 
@@ -2423,11 +3102,7 @@ export function mountIntakeDrawer(config = {}) {
   function renderCreatePanel() {
     const canCreate = allowedCategories().length > 0
     return el('div', { className: `ai2h-intake-panel${state.tab === 'create' ? ' is-active' : ''}` }, [
-      !canCreate
-        ? renderCreateAccess()
-        : state.targets.length > 0
-          ? renderTargetsRecap()
-          : renderCreateForm(),
+      !canCreate ? renderCreateAccess() : renderCreateForm(),
     ])
   }
 
@@ -2601,6 +3276,7 @@ export function mountIntakeDrawer(config = {}) {
         },
       }),
       el('div', { className: 'ai2h-intake-card__actions' }, [
+        renderRevealLink(item),
         renderArchiveButton(item),
         el('button', {
           type: 'button',
@@ -2630,12 +3306,13 @@ export function mountIntakeDrawer(config = {}) {
           ])
         : null,
       el('div', { className: 'ai2h-intake-card__actions' }, [
-        pageUrl
+        renderRevealLink(item) ||
+        (pageUrl
           ? el('a', { className: 'ai2h-intake-card__link', href: pageUrl }, [
               el('span', { text: 'Voir sur la page' }),
               svgIcon(ICONS.external),
             ])
-          : el('span', { className: 'ai2h-intake-card__spacer' }),
+          : el('span', { className: 'ai2h-intake-card__spacer' })),
         el('button', {
           type: 'button',
           className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
@@ -2675,8 +3352,11 @@ export function mountIntakeDrawer(config = {}) {
       ]),
       el('h3', { className: 'ai2h-intake-card__title', text: itemTitle(item) }),
       failed ? renderAgentNote(item) : renderStepper(item),
-      canArchive(item)
-        ? el('div', { className: 'ai2h-intake-card__actions' }, [renderArchiveButton(item)])
+      renderRevealLink(item) || canArchive(item)
+        ? el('div', { className: 'ai2h-intake-card__actions' }, [
+            renderRevealLink(item),
+            canArchive(item) ? renderArchiveButton(item) : null,
+          ])
         : null,
     ])
   }
@@ -2689,6 +3369,9 @@ export function mountIntakeDrawer(config = {}) {
         el('span', { text: formatDate(item.intake_verified_at || item.intake_updated_at) }),
       ]),
       el('h3', { className: 'ai2h-intake-card__title', text: itemTitle(item) }),
+      renderRevealLink(item)
+        ? el('div', { className: 'ai2h-intake-card__actions' }, [renderRevealLink(item)])
+        : null,
     ])
   }
 
@@ -2921,7 +3604,8 @@ export function mountIntakeDrawer(config = {}) {
       openDrawer('track')
       return
     }
-    state.createKind = action
+    // 'draft' reopens the changes waiting to be sent, as they are.
+    if (action !== 'draft') state.createKind = action
     openDrawer('create')
   }
 
@@ -2947,6 +3631,16 @@ export function mountIntakeDrawer(config = {}) {
       )
     return el('div', { className: 'ai2h-intake-menu', role: 'menu', 'aria-label': 'Que voulez-vous faire ?' }, [
       el('p', { className: 'ai2h-intake-menu__title', text: 'Que voulez-vous faire ?' }),
+      state.targets.length > 0
+        ? item(
+            'draft',
+            svgIcon(ICONS.pencil),
+            'Reprendre ma demande',
+            state.targets.length > 1
+              ? `${state.targets.length} changements à envoyer`
+              : '1 changement à envoyer'
+          )
+        : null,
       item(
         'target',
         targetIcon(),
@@ -3003,7 +3697,7 @@ export function mountIntakeDrawer(config = {}) {
   }
 
   function render(options = {}) {
-    if (state.capturing || state.targeting) {
+    if (state.targeting) {
       const existing = document.getElementById('ai2h-intake-root')
       if (existing) existing.replaceChildren()
       return
@@ -3043,6 +3737,7 @@ export function mountIntakeDrawer(config = {}) {
         'aria-label': 'Intake',
       },
       [
+        renderResizeHandle(),
         el('div', { className: 'ai2h-intake-drawer__header' }, [
           el('span', { className: 'ai2h-intake-drawer__mark' }, [targetIcon()]),
           el('h2', { className: 'ai2h-intake-drawer__title', text: 'Intake' }),
@@ -3079,6 +3774,7 @@ export function mountIntakeDrawer(config = {}) {
         drawer,
       ].filter(Boolean)
     )
+    applyDrawerWidth(drawer)
 
     if (animateOpen && state.open) {
       requestAnimationFrame(() => {
@@ -3117,7 +3813,11 @@ export function mountIntakeDrawer(config = {}) {
   const targetShortcutEnabled = !revealSequence.includes(TARGET_SHORTCUT)
 
   document.addEventListener('keydown', (event) => {
-    if (state.targeting || state.capturing) return
+    if (state.targeting) return
+    if (event.key === 'Escape' && state.confirm) {
+      askConfirm(null)
+      return
+    }
     if (event.key === 'Escape' && state.menuOpen) {
       state.menuOpen = false
       render()
@@ -3170,8 +3870,10 @@ export function mountIntakeDrawer(config = {}) {
   })
 
   async function boot() {
-    await loadFilesMemory()
+    await Promise.all([loadFilesMemory(), loadTargetsMemory()])
     render()
+    resumePendingReveal()
+    resumePendingEdit()
     if (initialLinkToken) exchangeLinkToken(initialLinkToken)
     // Fill the launcher badge with requests waiting on the user.
     else if (state.revealed && !needsLogin()) loadIntakes()
