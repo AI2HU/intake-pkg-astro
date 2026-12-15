@@ -1,7 +1,7 @@
 {
   "name": "@ai2h/astro-intake",
   "description": "Astro integration for the Intake feedback drawer",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "engines": {
     "node": ">=22.12.0"
   },
