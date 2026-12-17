@@ -1933,3 +1933,62 @@ button.ai2h-intake-card__link:focus-visible {
     animation: none;
   }
 }
+
+/* -------------------------------------------------------------------------
+ * Review on the element: "Ça ne va pas" / "Valider" beside the framed target
+ * ------------------------------------------------------------------------- */
+
+.ai2h-intake-review .ai2h-intake-target__box {
+  transition: none;
+  z-index: 1;
+}
+
+.ai2h-intake-review__pop {
+  z-index: 2;
+}
+
+.ai2h-intake-review__pop:focus {
+  outline: none;
+}
+
+.ai2h-intake-review__pop .ai2h-intake-pop__label {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+.ai2h-intake-review__pop .ai2h-intake-card__note p {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+button.ai2h-intake-review__close {
+  flex: none !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 1.75rem !important;
+  height: 1.75rem !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0.4rem !important;
+  background: transparent !important;
+  color: #667085 !important;
+  cursor: pointer !important;
+}
+
+button.ai2h-intake-review__close:hover,
+button.ai2h-intake-review__close:focus-visible {
+  background: #f2f4f7 !important;
+  color: #101828 !important;
+  outline: none !important;
+}
+
+.ai2h-intake-review__close svg {
+  width: 1rem;
+  height: 1rem;
+}
