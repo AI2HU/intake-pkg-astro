@@ -1633,7 +1633,7 @@ export function mountIntakeDrawer(config = {}) {
       node instanceof Element &&
       Boolean(
         node.closest(
-          `#${TARGET_ROOT_ID}, #ai2h-intake-root, .ai2h-intake-capture-overlay, .ai2h-intake-review`
+          `#${TARGET_ROOT_ID}, #ai2h-intake-root, .ai2h-intake-capture-overlay`
         )
       )
     )
@@ -1869,7 +1869,7 @@ export function mountIntakeDrawer(config = {}) {
   /** `editId`: a target of the list being changed instead of a new one. */
   function startTargeting({ editId = null } = {}) {
     if (targeting) return
-    if (reviewCleanup) reviewCleanup()
+    if (revealCleanup) revealCleanup()
     state.menuOpen = false
     state.open = false
     state.closing = false
@@ -2591,18 +2591,18 @@ export function mountIntakeDrawer(config = {}) {
    * The element for a locator: same path and text, else same text, else (unless
    * `strict`) same path and tag, as a request carried out may have changed the text.
    */
-  function findLocated(locator, { strict = false } = {}) {
+  function findLocated(locator, { strict = false, root = document } = {}) {
     if (locator.region) return { region: locator.region }
     let byPath = null
     try {
-      byPath = locator.selector ? document.querySelector(locator.selector) : null
+      byPath = locator.selector ? root.querySelector(locator.selector) : null
     } catch {
       byPath = null
     }
     if (byPath && isOwnNode(byPath)) byPath = null
     if (byPath && locator.text && normText(byPath) === locator.text) return { node: byPath }
     if (locator.text && locator.tag) {
-      for (const node of document.getElementsByTagName(locator.tag)) {
+      for (const node of root.getElementsByTagName(locator.tag)) {
         if (!isOwnNode(node) && normText(node) === locator.text) return { node }
       }
     }
@@ -2625,7 +2625,6 @@ export function mountIntakeDrawer(config = {}) {
   }
 
   let revealCleanup = null
-  let reviewCleanup = null
 
   function showRevealToast(text) {
     const toast = el('div', { className: 'ai2h-intake-reveal__toast', role: 'status', text })
@@ -2642,6 +2641,10 @@ export function mountIntakeDrawer(config = {}) {
     const label = el('div', { className: 'ai2h-intake-reveal__label', text: title })
     layer.append(...frames, label)
     document.body.append(layer)
+    // The drawer stays open: lift its dimming and keep the frame behind the drawer.
+    const drawerRoot = document.getElementById('ai2h-intake-root')
+    drawerRoot?.classList.add('is-revealing')
+    if (state.open) layer.classList.add('ai2h-intake-reveal--behind-drawer')
 
     let raf = 0
     const draw = () => {
@@ -2689,6 +2692,7 @@ export function mountIntakeDrawer(config = {}) {
       window.removeEventListener('keydown', onKey, true)
       window.removeEventListener('pointerdown', onPointer, true)
       layer.remove()
+      drawerRoot?.classList.remove('is-revealing')
       if (revealCleanup === cleanup) revealCleanup = null
     }
     window.addEventListener('keydown', onKey, true)
@@ -2697,243 +2701,53 @@ export function mountIntakeDrawer(config = {}) {
     revealCleanup = cleanup
   }
 
-  const REVIEW_BLOCKED_EVENTS = [
-    'pointerdown',
-    'pointerup',
-    'mousedown',
-    'mouseup',
-    'click',
-    'dblclick',
-    'auxclick',
-    'contextmenu',
-    'touchstart',
-    'touchend',
-  ]
-
-  function isReviewItem(item) {
-    return item.intake_status === 'completed' && !item.intake_verified_at
-  }
-
-  /**
-   * A request waiting for review: the drawer closes and the element stays framed,
-   * with the same choice as on its card ("Ça ne va pas" / "Valider").
-   */
-  function openReview(found, item) {
-    if (revealCleanup) revealCleanup()
-    if (reviewCleanup) reviewCleanup()
-
-    const layer = el('div', { className: 'ai2h-intake-reveal ai2h-intake-review' })
-    const frames = found.map((_, index) =>
-      el('div', {
-        className: index === 0 ? 'ai2h-intake-target__box is-selected' : 'ai2h-intake-reveal__frame',
-      })
-    )
-    const error = el('p', { className: 'ai2h-intake-pop__error', hidden: 'true' })
-    const note = typeof item.intake_agent_note === 'string' ? item.intake_agent_note.trim() : ''
-    const rejectBtn = el('button', {
-      type: 'button',
-      className: 'ai2h-intake-pop__btn',
-      text: 'Ça ne va pas',
-      onClick: () => beginFollowUp(item),
-    })
-    const validateBtn = el('button', {
-      type: 'button',
-      className: 'ai2h-intake-pop__btn ai2h-intake-pop__btn--primary',
-      text: 'Valider',
-      onClick: () => validateFromReview(),
-    })
-    const pop = el(
-      'div',
-      {
-        className: 'ai2h-intake-pop ai2h-intake-review__pop',
-        role: 'dialog',
-        'aria-label': 'Valider la demande',
-      },
-      [
-        el('div', { className: 'ai2h-intake-pop__head' }, [
-          el('span', { className: 'ai2h-intake-pop__label', text: itemTitle(item) }),
-          el(
-            'button',
-            {
-              type: 'button',
-              className: 'ai2h-intake-review__close',
-              'aria-label': 'Fermer',
-              title: 'Fermer',
-              onClick: () => cleanup(),
-            },
-            [svgIcon(ICONS.close)]
-          ),
-        ]),
-        found.length === 0
-          ? el('p', {
-              className: 'ai2h-intake-pop__notice',
-              text: 'Élément introuvable sur cette page : elle a peut-être changé.',
-            })
-          : null,
-        note
-          ? el('div', { className: 'ai2h-intake-card__note' }, [
-              el('strong', { text: 'Ce qui a été fait' }),
-              el('p', { text: note }),
-            ])
-          : null,
-        error,
-        el('div', { className: 'ai2h-intake-pop__actions' }, [rejectBtn, validateBtn]),
-      ]
-    )
-    pop.tabIndex = -1
-    layer.append(...frames, pop)
-    document.body.append(layer)
-
-    let raf = 0
-    let closed = false
-    const draw = () => {
-      let anchor = null
-      found.forEach((located, index) => {
-        const rect = locatedRect(located)
-        const frame = frames[index]
-        if (!rect || rect.width < 1 || rect.height < 1) {
-          frame.hidden = true
-          return
-        }
-        const pad = 4
-        frame.hidden = false
-        frame.style.left = `${rect.left - pad}px`
-        frame.style.top = `${rect.top - pad}px`
-        frame.style.width = `${rect.width + pad * 2}px`
-        frame.style.height = `${rect.height + pad * 2}px`
-        if (!anchor) anchor = rect
-      })
-      placeFloating(pop, anchor)
-      raf = requestAnimationFrame(draw)
-    }
-
-    function onBlock(event) {
-      const node = event.target
-      if (node instanceof Element && node.closest('.ai2h-intake-review__pop')) return
-      event.preventDefault()
-      event.stopPropagation()
-    }
-
-    function onKey(event) {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      cleanup()
-    }
-
-    function cleanup() {
-      if (closed) return
-      closed = true
-      cancelAnimationFrame(raf)
-      for (const type of REVIEW_BLOCKED_EVENTS) {
-        window.removeEventListener(type, onBlock, true)
-      }
-      window.removeEventListener('keydown', onKey, true)
-      layer.remove()
-      if (reviewCleanup === cleanup) reviewCleanup = null
-    }
-
-    async function validateFromReview() {
-      if (state.verifyingId || closed) return
-      if (item.intake_status !== 'completed' || item.intake_verified_at) {
-        cleanup()
-        reopenReviewList()
-        return
-      }
-      rejectBtn.disabled = true
-      validateBtn.disabled = true
-      validateBtn.textContent = 'Validation…'
-      error.hidden = true
-      state.verifyOk = ''
-      state.verifyError = ''
-      await submitVerify(item)
-      if (closed) return
-      if (!state.verifyOk) {
-        error.textContent = state.verifyError || 'Échec de la vérification'
-        error.hidden = false
-        rejectBtn.disabled = false
-        validateBtn.disabled = false
-        validateBtn.textContent = 'Valider'
-        return
-      }
-      cleanup()
-      reopenReviewList()
-    }
-
-    const first = found[0]
-    if (first?.node) {
-      first.node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
-    } else if (first?.region) {
-      window.scrollTo({
-        top: Math.max(0, first.region.y - window.innerHeight / 2 + first.region.height / 2),
-        behavior: 'smooth',
-      })
-    }
-    draw()
-    for (const type of REVIEW_BLOCKED_EVENTS) {
-      window.addEventListener(type, onBlock, true)
-    }
-    window.addEventListener('keydown', onKey, true)
-    reviewCleanup = cleanup
-    requestAnimationFrame(() => pop.focus())
-  }
-
-  /** Back to Suivi, on the requests that still wait for the user. */
-  function reopenReviewList() {
-    state.tab = 'track'
-    state.trackFilter = 'action'
-    saveMemory()
-    openDrawer('track')
-  }
-
   /** Frames the elements, waiting up to `waitMs` for them (a page just opened may render late). */
-  async function revealOnThisPage(entry, title, waitMs = 0, reviewItem = null) {
+  async function revealOnThisPage(entry, title, waitMs = 0) {
     const started = Date.now()
     let found = []
     for (;;) {
-      found = entry.elements.map(findLocated).filter(Boolean)
+      found = entry.elements.map((locator) => findLocated(locator)).filter(Boolean)
       if (found.length === entry.elements.length || Date.now() - started >= waitMs) break
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
-    if (reviewItem) {
-      openReview(found, reviewItem)
-      return
-    }
     if (found.length === 0) {
       showRevealToast('Élément introuvable sur cette page : elle a peut-être changé.')
+      render()
       return
     }
     highlightLocated(found, title)
   }
 
-  /** "Voir l'élément": on this page frame it now, else open its page and frame it there. */
-  function revealIntakeTarget(item) {
+  let revealNavSeq = 0
+
+  /** "Voir l'élément": frame it on this page, else open its page and frame it there. The drawer stays open. */
+  async function revealIntakeTarget(item) {
     const entry = locatorEntry(item.intake_id)
     if (!entry) return
     const title = itemTitle(item)
-    const review = isReviewItem(item)
+    state.menuOpen = false
+    const token = ++revealNavSeq
     if (isCurrentPage(entry.pageUrl)) {
-      state.menuOpen = false
-      closeDrawer()
-      revealOnThisPage(entry, title, 0, review ? item : null)
+      revealOnThisPage(entry, title)
       return
     }
+    // Without a client-side router the page reloads: the next one frames the element.
     try {
-      const note = typeof item.intake_agent_note === 'string' ? item.intake_agent_note.trim() : ''
       sessionStorage.setItem(
         PENDING_REVEAL_KEY,
-        JSON.stringify({
-          intakeId: item.intake_id,
-          title,
-          at: Date.now(),
-          review,
-          note: review ? note : undefined,
-        })
+        JSON.stringify({ intakeId: item.intake_id, title, at: Date.now() })
       )
     } catch {
       // storage unavailable: the page still opens
     }
-    location.assign(samePagePath(entry.pageUrl))
+    const arrived = await openPageKeepingDrawer(entry.pageUrl)
+    if (!arrived || token !== revealNavSeq) return
+    try {
+      sessionStorage.removeItem(PENDING_REVEAL_KEY)
+    } catch {
+      // storage unavailable
+    }
+    revealOnThisPage(entry, title, REVEAL_WAIT_MS)
   }
 
   /** After "Voir l'élément" opened another page: frame the element there. */
@@ -2948,27 +2762,126 @@ export function mountIntakeDrawer(config = {}) {
     if (!pending || Date.now() - (pending.at || 0) > 60_000) return
     const entry = locatorEntry(pending.intakeId)
     if (!entry || !isCurrentPage(entry.pageUrl)) return
-    const reviewItem = pending.review
-      ? state.intakes.find((item) => item.intake_id === pending.intakeId) || {
-          intake_id: pending.intakeId,
-          intake_status: 'completed',
-          intake_title: String(pending.title || ''),
-          intake_agent_note: String(pending.note || ''),
-        }
-      : null
-    revealOnThisPage(entry, String(pending.title || ''), REVEAL_WAIT_MS, reviewItem)
+    revealOnThisPage(entry, String(pending.title || ''), REVEAL_WAIT_MS)
+  }
+
+  const REOPEN_KEY = `ai2h-intake:reopen:${apiBase}`
+  const REOPEN_MAX_AGE_MS = 60_000
+
+  function clearReopen() {
+    try {
+      sessionStorage.removeItem(REOPEN_KEY)
+    } catch {
+      // storage unavailable
+    }
+  }
+
+  /**
+   * Opens a page of this site with the drawer left open. A client-side router keeps
+   * this script (and the open drawer) alive; a full page load reopens the drawer
+   * on the same tab. Resolves true once the new page is shown here, false when the
+   * page reloaded or did not change.
+   */
+  async function openPageKeepingDrawer(url) {
+    const href = samePagePath(url)
+    if (!href) return false
+    saveMemory()
+    try {
+      sessionStorage.setItem(REOPEN_KEY, JSON.stringify({ tab: state.tab, at: Date.now() }))
+    } catch {
+      // storage unavailable: a full page load then opens with the drawer closed
+    }
+    let pageLoaded = false
+    const onPageLoad = () => {
+      pageLoaded = true
+    }
+    document.addEventListener('astro:page-load', onPageLoad)
+    softNavigate(href)
+    const arrived = await waitFor(() => isCurrentPage(href), REVEAL_WAIT_MS)
+    // Astro swaps the page after the address changes: wait for it, or settle briefly elsewhere.
+    if (arrived) await waitFor(() => pageLoaded, 600)
+    document.removeEventListener('astro:page-load', onPageLoad)
+    clearReopen()
+    return Boolean(arrived)
+  }
+
+  /** On a page opened by openPageKeepingDrawer that fully reloaded: open the drawer again. */
+  function resumeOpenDrawer() {
+    let pending = null
+    try {
+      pending = JSON.parse(sessionStorage.getItem(REOPEN_KEY) || 'null')
+    } catch {
+      return
+    }
+    clearReopen()
+    if (!pending || Date.now() - (pending.at || 0) > REOPEN_MAX_AGE_MS) return
+    if (state.open || !state.revealed) return
+    openDrawer(pending.tab === 'create' ? 'create' : 'track')
+  }
+
+  // Other pages read from their HTML, to tell whether "Voir l'élément" can find its element there.
+  const pageLocateCache = new Map()
+  const PAGE_LOCATE_MAX_AGE_MS = 60_000
+
+  function loadPageForLocate(href) {
+    const record = { doc: undefined, at: Date.now() }
+    pageLocateCache.set(href, record)
+    fetch(href, { credentials: 'same-origin', headers: { Accept: 'text/html' } })
+      .then(async (response) => {
+        const type = response.headers.get('content-type') || ''
+        if (!response.ok || !type.includes('text/html')) return null
+        return new DOMParser().parseFromString(await response.text(), 'text/html')
+      })
+      .catch(() => null)
+      .then((doc) => {
+        record.doc = doc
+        if (pageLocateCache.get(href) === record && state.open) render()
+      })
+  }
+
+  /**
+   * Whether "Voir l'élément" can frame its element: 'found', 'missing', 'checking'
+   * (its other page is being read) or 'unknown' (that page could not be read).
+   */
+  function revealAvailability(entry) {
+    if (entry.elements.some((locator) => locator.region)) return 'found'
+    if (isCurrentPage(entry.pageUrl)) {
+      return entry.elements.some((locator) => findLocated(locator)) ? 'found' : 'missing'
+    }
+    const href = samePagePath(entry.pageUrl)
+    let record = pageLocateCache.get(href)
+    if (!record || Date.now() - record.at > PAGE_LOCATE_MAX_AGE_MS) {
+      loadPageForLocate(href)
+      record = pageLocateCache.get(href)
+    }
+    if (record.doc === undefined) return 'checking'
+    if (record.doc === null) return 'unknown'
+    const root = record.doc
+    return entry.elements.some((locator) => findLocated(locator, { root })) ? 'found' : 'missing'
   }
 
   function renderRevealLink(item) {
-    if (!locatorEntry(item.intake_id)) return null
+    const entry = locatorEntry(item.intake_id)
+    if (!entry) return null
+    const availability = revealAvailability(entry)
+    const missing = availability === 'missing'
+    const checking = availability === 'checking'
+    const label = missing ? 'Élément introuvable' : 'Voir l’élément'
     return el(
       'button',
       {
         type: 'button',
         className: 'ai2h-intake-card__link',
+        disabled: missing || checking ? 'true' : undefined,
+        'aria-busy': checking ? 'true' : undefined,
+        title: missing
+          ? 'Élément introuvable sur sa page : elle a peut-être changé.'
+          : checking
+            ? 'Recherche de l’élément…'
+            : undefined,
         onClick: () => revealIntakeTarget(item),
       },
-      [targetIcon(), el('span', { text: 'Voir l’élément' })]
+      [targetIcon(), el('span', { text: label })]
     )
   }
 
@@ -3434,6 +3347,104 @@ export function mountIntakeDrawer(config = {}) {
     )
   }
 
+  /** The agent's check recipe: `{ steps: [{ url, action, expect }], needsPublish }`, or null. */
+  function agentCheck(item) {
+    const check = item.intake_agent_check
+    if (!check || typeof check !== 'object') return null
+    const steps = (Array.isArray(check.steps) ? check.steps : [])
+      .filter((step) => step && typeof step.action === 'string' && step.action.trim())
+      .map((step) => ({
+        url: typeof step.url === 'string' ? step.url.trim() : '',
+        action: step.action.trim(),
+        expect: typeof step.expect === 'string' ? step.expect.trim() : '',
+      }))
+    const needsPublish = check.needs_publish === true
+    if (steps.length === 0 && !needsPublish) return null
+    return { steps, needsPublish }
+  }
+
+  function pageLabel(url) {
+    let path = `${url.pathname}${url.search}`
+    try {
+      path = decodeURI(path)
+    } catch {
+      // keep it encoded
+    }
+    if (url.origin !== location.origin) return `${url.host}${path === '/' ? '' : path}`
+    return path === '/' ? 'Page d’accueil' : path
+  }
+
+  /**
+   * Link of a check step. A page of this site opens with the drawer left open; another
+   * site opens in a new tab. The current page needs no link.
+   */
+  function renderPageLink(url, { className = 'ai2h-intake-check__link', label = '' } = {}) {
+    let target = null
+    try {
+      target = new URL(url, location.href)
+    } catch {
+      return null
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return null
+    if (target.origin !== location.origin) {
+      return el(
+        'a',
+        { className, href: target.href, target: '_blank', rel: 'noopener noreferrer' },
+        [el('span', { text: label || pageLabel(target) }), svgIcon(ICONS.external)]
+      )
+    }
+    if (isCurrentPage(target.href)) {
+      return el('span', { className: 'ai2h-intake-check__here', text: 'Vous êtes sur cette page' })
+    }
+    return el(
+      'a',
+      {
+        className,
+        href: target.href,
+        onClick: (event) => {
+          // Cmd/Ctrl/Shift/middle click: let the browser open a new tab or window.
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return
+          event.preventDefault()
+          state.menuOpen = false
+          openPageKeepingDrawer(target.href).then(() => render())
+        },
+      },
+      [el('span', { text: label || pageLabel(target) }), svgIcon(ICONS.external)]
+    )
+  }
+
+  function renderCheck(item) {
+    const check = agentCheck(item)
+    if (!check) return null
+    return el('div', { className: 'ai2h-intake-check' }, [
+      el('strong', { className: 'ai2h-intake-check__title', text: 'Comment vérifier' }),
+      check.needsPublish
+        ? el('p', {
+            className: 'ai2h-intake-check__publish',
+            text: 'Ces changements apparaissent sur le site une fois publié.',
+          })
+        : null,
+      check.steps.length
+        ? el(
+            'ol',
+            { className: 'ai2h-intake-check__steps' },
+            check.steps.map((step) =>
+              el('li', { className: 'ai2h-intake-check__step' }, [
+                step.url ? renderPageLink(step.url) : null,
+                el('p', { className: 'ai2h-intake-check__action', text: step.action }),
+                step.expect
+                  ? el('p', { className: 'ai2h-intake-check__expect' }, [
+                      el('span', { text: 'Attendu : ' }),
+                      step.expect,
+                    ])
+                  : null,
+              ])
+            )
+          )
+        : null,
+    ])
+  }
+
   const TRACK_STEPS = ['Reçue', 'Comprise', 'En dév.', 'À valider', 'Validée']
 
   function clearTrackMessages() {
@@ -3573,7 +3584,6 @@ export function mountIntakeDrawer(config = {}) {
 
   /** "Ça ne va pas": write the follow-up in the drawer, same place as from the card. */
   function beginFollowUp(item) {
-    if (reviewCleanup) reviewCleanup()
     state.createKind = ''
     state.followUp = { id: item.intake_id, title: itemTitle(item) }
     state.bodyDraft = `À propos de « ${itemTitle(item)} » : `
@@ -3602,6 +3612,10 @@ export function mountIntakeDrawer(config = {}) {
     const busy = state.verifyingId === item.intake_id
     const note = typeof item.intake_agent_note === 'string' ? item.intake_agent_note.trim() : ''
     const pageUrl = samePagePath(item.client_context?.page_url || '')
+    const pageLink =
+      pageUrl && !isCurrentPage(pageUrl)
+        ? renderPageLink(pageUrl, { className: 'ai2h-intake-card__link', label: 'Voir sur la page' })
+        : null
     return el('article', { className: 'ai2h-intake-card' }, [
       el('div', { className: 'ai2h-intake-card__meta' }, [
         renderBadge('À valider', 'accent'),
@@ -3614,14 +3628,9 @@ export function mountIntakeDrawer(config = {}) {
             el('p', { text: note }),
           ])
         : null,
+      renderCheck(item),
       el('div', { className: 'ai2h-intake-card__actions' }, [
-        renderRevealLink(item) ||
-        (pageUrl
-          ? el('a', { className: 'ai2h-intake-card__link', href: pageUrl }, [
-              el('span', { text: 'Voir sur la page' }),
-              svgIcon(ICONS.external),
-            ])
-          : el('span', { className: 'ai2h-intake-card__spacer' })),
+        renderRevealLink(item) || pageLink || el('span', { className: 'ai2h-intake-card__spacer' }),
         el('button', {
           type: 'button',
           className: 'ai2h-intake-btn ai2h-intake-btn--secondary',
@@ -4156,7 +4165,10 @@ export function mountIntakeDrawer(config = {}) {
 
   // View transitions replace <body>, which drops the drawer root and the targeting layer.
   document.addEventListener('astro:after-swap', () => {
-    if (reviewCleanup) reviewCleanup()
+    if (revealCleanup) revealCleanup()
+    // The drawer stayed open through a client-side navigation: nothing to reopen.
+    clearReopen()
+    pageLocateCache.clear()
     if (targeting) stopTargeting()
     else render()
   })
@@ -4172,6 +4184,7 @@ export function mountIntakeDrawer(config = {}) {
   async function boot() {
     await Promise.all([loadFilesMemory(), loadTargetsMemory()])
     render()
+    resumeOpenDrawer()
     resumePendingReveal()
     resumePendingEdit()
     if (initialLinkToken) exchangeLinkToken(initialLinkToken)

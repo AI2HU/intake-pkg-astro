@@ -53,6 +53,8 @@ export type IntakeRead = {
   intake_agent_retry_count: number
   /** Agent's closing note: what it did (e.g. Orbiit OS changes) or why it failed. */
   intake_agent_note: string | null
+  /** How the person who asked can check the change, step by step. */
+  intake_agent_check?: IntakeAgentCheck | null
   intake_verified_at: string | null
   intake_created_at: string
   intake_updated_at: string
@@ -60,6 +62,19 @@ export type IntakeRead = {
   client_context?: IntakeClientContext | null
   /** Nested when `intake_scope_id` is set (from list/get intakes). */
   scope: IntakeScopeSummary | null
+}
+
+export type IntakeAgentCheckStep = {
+  /** Page to open for this step, or "" to stay on the page of the step before. */
+  url: string
+  action: string
+  expect: string
+}
+
+export type IntakeAgentCheck = {
+  steps: IntakeAgentCheckStep[]
+  /** The change shows on the site only once it is published. */
+  needs_publish: boolean
 }
 
 export type IntakeListResponse = {

@@ -35,6 +35,10 @@
   pointer-events: auto;
 }
 
+#ai2h-intake-root.is-revealing .ai2h-intake-backdrop.is-open {
+  opacity: 0;
+}
+
 .ai2h-intake-drawer {
   position: fixed;
   top: 0;
@@ -1648,6 +1652,113 @@ html.ai2h-intake-targeting .ai2h-intake-pop button {
   white-space: pre-wrap;
 }
 
+/* "Comment vérifier": the agent's check steps */
+.ai2h-intake-check {
+  padding: 0.6rem 0.75rem;
+  border: 1px solid #eaecf0;
+  border-radius: 0.6rem;
+  font: 400 0.85rem/1.45 system-ui, -apple-system, Segoe UI, sans-serif;
+  color: #364153;
+}
+
+.ai2h-intake-check__title {
+  display: block;
+  margin-bottom: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.ai2h-intake-check__publish {
+  margin: 0 0 0.5rem;
+  padding: 0.4rem 0.55rem;
+  border-radius: 0.4rem;
+  background: #fffaeb;
+  color: #93370d;
+  font-size: 0.8rem;
+}
+
+.ai2h-intake-check__steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: ai2h-intake-check;
+}
+
+.ai2h-intake-check__step {
+  position: relative;
+  margin: 0;
+  padding: 0 0 0 1.75rem;
+  counter-increment: ai2h-intake-check;
+}
+
+.ai2h-intake-check__step + .ai2h-intake-check__step {
+  margin-top: 0.6rem;
+}
+
+.ai2h-intake-check__step::before {
+  content: counter(ai2h-intake-check);
+  position: absolute;
+  left: 0;
+  top: 0.05rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.2rem;
+  height: 1.2rem;
+  border-radius: 999px;
+  background: #f2f4f7;
+  color: #344054;
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.ai2h-intake-check__action,
+.ai2h-intake-check__expect {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.ai2h-intake-check__expect {
+  color: #667085;
+  font-size: 0.8rem;
+}
+
+.ai2h-intake-check__expect span {
+  font-weight: 600;
+}
+
+.ai2h-intake-check__link,
+.ai2h-intake-check__here {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 100%;
+  margin-bottom: 0.15rem;
+  font: 600 0.8rem/1.3 system-ui, -apple-system, Segoe UI, sans-serif;
+}
+
+.ai2h-intake-check__link {
+  color: var(--ai2h-intake-accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.ai2h-intake-check__link:hover,
+.ai2h-intake-check__link:focus-visible {
+  text-decoration: underline;
+}
+
+.ai2h-intake-check__link svg {
+  flex: none;
+  width: 0.8rem;
+  height: 0.8rem;
+}
+
+.ai2h-intake-check__here {
+  color: #98a2b3;
+  font-weight: 500;
+}
+
 .ai2h-intake-card__actions {
   display: flex;
   align-items: center;
@@ -1875,11 +1986,26 @@ button.ai2h-intake-card__link:focus-visible {
   outline: none;
 }
 
+button.ai2h-intake-card__link:disabled {
+  color: #98a2b3 !important;
+  cursor: default !important;
+  text-decoration: none;
+}
+
+button.ai2h-intake-card__link[aria-busy='true'] {
+  cursor: progress !important;
+}
+
 .ai2h-intake-reveal {
   position: fixed;
   inset: 0;
   z-index: calc(var(--ai2h-intake-z) + 5);
   pointer-events: none;
+}
+
+/* Framed while the drawer is open: above the page, below the drawer. */
+.ai2h-intake-reveal.ai2h-intake-reveal--behind-drawer {
+  z-index: calc(var(--ai2h-intake-z) + 1);
 }
 
 .ai2h-intake-reveal [hidden] {
@@ -1934,61 +2060,3 @@ button.ai2h-intake-card__link:focus-visible {
   }
 }
 
-/* -------------------------------------------------------------------------
- * Review on the element: "Ça ne va pas" / "Valider" beside the framed target
- * ------------------------------------------------------------------------- */
-
-.ai2h-intake-review .ai2h-intake-target__box {
-  transition: none;
-  z-index: 1;
-}
-
-.ai2h-intake-review__pop {
-  z-index: 2;
-}
-
-.ai2h-intake-review__pop:focus {
-  outline: none;
-}
-
-.ai2h-intake-review__pop .ai2h-intake-pop__label {
-  white-space: normal;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-}
-
-.ai2h-intake-review__pop .ai2h-intake-card__note p {
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-button.ai2h-intake-review__close {
-  flex: none !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  width: 1.75rem !important;
-  height: 1.75rem !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  border-radius: 0.4rem !important;
-  background: transparent !important;
-  color: #667085 !important;
-  cursor: pointer !important;
-}
-
-button.ai2h-intake-review__close:hover,
-button.ai2h-intake-review__close:focus-visible {
-  background: #f2f4f7 !important;
-  color: #101828 !important;
-  outline: none !important;
-}
-
-.ai2h-intake-review__close svg {
-  width: 1rem;
-  height: 1rem;
-}
